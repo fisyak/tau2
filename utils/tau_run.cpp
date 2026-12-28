@@ -618,28 +618,34 @@ bool findFuncOrCalls(std::vector<const char *> names, BPatch_Vector<BPatch_point
 
   }
 
-  //Moderately expensive loop here.  Perhaps we should make a name->point map first
-  // and just do lookups through that.
-  BPatch_Vector<BPatch_function *> *all_funcs = appImage->getProcedures();
+  // Iterate executable (non-shared-library) modules directly rather than
+  // calling appImage->getProcedures(), which eagerly triggers Dyninst
+  // ParseAPI gap-parsing across large loaded shared libraries such as
+  // libTAUsh-*.so only to discard them below.
+  BPatch_Vector<BPatch_module *> *modules = appImage->getModules();
   int initial_points_size = points.size();
   for (std::vector<const char *>::iterator i = names.begin(); i != names.end(); i++) {
-    BPatch_Vector<BPatch_function *>::iterator j;
-    for (j = all_funcs->begin(); j != all_funcs->end(); j++)
-      {
-       BPatch_function *f = *j;
-       if (f->getModule()->isSharedLib())
-         continue;
-       BPatch_Vector<BPatch_point *> *fpoints = f->findPoint(BPatch_locSubroutine);
-       if (!fpoints || !fpoints->size())
-         continue;
-       BPatch_Vector<BPatch_point *>::iterator j;
-       for (j = fpoints->begin(); j != fpoints->end(); j++) {
-         std::string callee = (*j)->getCalledFunctionName();
-         if (callee == std::string(*i)) {
-           points.push_back(*j);
-         }
-       }
+    if (!modules)
+      break;
+    for (BPatch_Vector<BPatch_module *>::iterator m = modules->begin(); m != modules->end(); m++) {
+      if ((*m)->isSharedLib())
+        continue;
+      BPatch_Vector<BPatch_function *> *mod_funcs = (*m)->getProcedures();
+      if (!mod_funcs)
+        continue;
+      for (BPatch_Vector<BPatch_function *>::iterator j = mod_funcs->begin(); j != mod_funcs->end(); j++) {
+        BPatch_function *f = *j;
+        BPatch_Vector<BPatch_point *> *fpoints = f->findPoint(BPatch_locSubroutine);
+        if (!fpoints || !fpoints->size())
+          continue;
+        for (BPatch_Vector<BPatch_point *>::iterator p = fpoints->begin(); p != fpoints->end(); p++) {
+          std::string callee = (*p)->getCalledFunctionName();
+          if (callee == std::string(*i)) {
+            points.push_back(*p);
+          }
+        }
       }
+    }
     if (points.size() != initial_points_size)
       return true;
   }
@@ -1509,10 +1515,10 @@ int main(int argc, char **argv){
     char modulename[256];
     for (j=0; j < m->size(); j++) {
       snprintf(modulename, sizeof(modulename),  "Module %s\n", (*m)[j]->getName(fname, FUNCNAMELEN));
-      BPatch_Vector<BPatch_function *> *p = (*m)[j]->getProcedures();
       dprintf("%s", modulename);
 
       if (!moduleConstraint(fname)) { // constraint 
+       BPatch_Vector<BPatch_function *> *p = (*m)[j]->getProcedures();
        for (i=0; i < p->size(); i++) {
          // For all procedures within the module, iterate  
          (*p)[i]->getName(fname, FUNCNAMELEN);
@@ -1559,10 +1565,10 @@ int main(int argc, char **argv){
 
     for (j=0; j < m->size(); j++) {
       snprintf(modulename, sizeof(modulename),  "Module %s\n", (*m)[j]->getName(fname, FUNCNAMELEN));
-      BPatch_Vector<BPatch_function *> *p = (*m)[j]->getProcedures();
       dprintf("%s", modulename);
 
       if (!moduleConstraint(fname)) { // constraint
+       BPatch_Vector<BPatch_function *> *p = (*m)[j]->getProcedures();
        for (i=0; i < p->size(); i++){
          // For all procedures within the module, iterate
          (*p)[i]->getName(fname, FUNCNAMELEN);
