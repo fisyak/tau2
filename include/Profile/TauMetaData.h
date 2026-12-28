@@ -23,6 +23,8 @@
 #include <Profile/TauMetaDataTypes.h>
 #include <Profile/TauUtil.h>
 #include <map>
+#include <utility>
+#include <vector>
 #include <string.h>
 #include <sstream>
 
@@ -129,6 +131,7 @@ public :
 };
 
 MetaDataRepo &Tau_metadata_getMetaData(int tid);
+void Tau_metadata_snapshot(int tid, std::vector<std::pair<Tau_metadata_key, Tau_metadata_value_t*> > &out);
 int Tau_metadata_writeMetaData(Tau_util_outputDevice *out, int counter, int tid);
 int Tau_metadata_writeMetaData(FILE *fp, int counter, int tid);
 int Tau_metadata_writeMetaData(Tau_util_outputDevice *out, int tid);

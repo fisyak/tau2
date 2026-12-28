@@ -285,11 +285,25 @@ __declspec(thread) int _Tau_global_insideTAU = 0;
  * glibc's _dl_update_slotinfo() during TLS DTV updates, and so all
  * threads observe shutdown immediately. */
 static std::atomic<int> lightsOut{0};
-/* This is the ONE flag that indicates whether thread 0 has exited. */
-static bool tauIsDestroyed = false;
+/* Process-wide teardown latch set once Tau_destructor_trigger() or
+ * Tau_profile_exit_all_threads() begins unwinding all threads and writing
+ * profiles. Stored next to lightsOut in the same read-mostly cache line so
+ * timer entry/exit checks incur near-zero overhead while immediately blocking
+ * unjoined runtime/worker threads from racing with teardown. */
+static std::atomic<bool> tauIsDestroyed{false};
+static thread_local bool tauInTeardownThread = false;
 
-bool& Tau_is_destroyed(void) {
-    return tauIsDestroyed;
+static inline bool isOtherThreadInTeardown() {
+    return __builtin_expect(tauIsDestroyed.load(std::memory_order_relaxed), 0) &&
+           !tauInTeardownThread;
+}
+
+bool Tau_is_destroyed(void) {
+    return tauIsDestroyed.load(std::memory_order_acquire);
+}
+
+bool Tau_is_other_thread_in_teardown(void) {
+    return tauIsDestroyed.load(std::memory_order_acquire) && !tauInTeardownThread;
 }
 
 static void Tau_stack_checkInit() {
@@ -543,7 +557,7 @@ static void Tau_start_timer_impl(void *functionInfo, int phase, int tid, bool re
 
   // Don't start throttled timers
   if (fi && fi->IsThrottled()) return;
-  if (Tau_global_getLightsOut()) return;
+  if (Tau_global_getLightsOut() || isOtherThreadInTeardown()) return;
 
   // Protect TAU from itself
   TauInternalFunctionGuard protects_this_function;
@@ -743,7 +757,7 @@ extern "C" void Tau_lite_start_timer(void *functionInfo, int phase)
   FunctionInfo *fi = (FunctionInfo *)functionInfo;
   // Don't start throttled timers
   if (fi->IsThrottled()) return;
-  if (Tau_global_getLightsOut()) return;
+  if (Tau_global_getLightsOut() || isOtherThreadInTeardown()) return;
 
   if (TauEnv_get_lite_enabled()) {
     // Protect TAU from itself
@@ -849,7 +863,10 @@ extern "C" void Tau_stop_timer(void *function_info, int tid ) {
 
   // Don't stop throttled timers
   if (fi->IsThrottled()) return;
-  //if (Tau_global_getLightsOut()) return;
+  // Block unjoined worker/daemon threads from mutating stacks or counters once
+  // process-wide teardown begins, while still letting the teardown thread unwind
+  // all open timers via Tau_stop_all_timers().
+  if (isOtherThreadInTeardown()) return;
 
   // Protect TAU from itself
   TauInternalFunctionGuard protects_this_function;
@@ -1040,7 +1057,7 @@ extern "C" void Tau_lite_stop_timer(void *function_info)
           return;
       }
   }
-  if (Tau_global_getLightsOut()) return;
+  if (Tau_global_getLightsOut() || isOtherThreadInTeardown()) return;
 
   if (TauEnv_get_lite_enabled()) {
     // Protect TAU from itself
@@ -1154,6 +1171,7 @@ extern Profiler * Tau_get_timer_at_stack_depth_task(int pos, int tid) {
 
 extern "C" void Tau_stop_all_timers(int tid)
 {
+  if (isOtherThreadInTeardown()) return;
   TauInternalFunctionGuard protects_this_function;
   // prevent this thread from coming entering twice (from exit and from stop)
   static thread_local bool in_here{false};
@@ -1163,6 +1181,10 @@ extern "C" void Tau_stop_all_timers(int tid)
      the same thing at the same time. So lock. */
   static std::mutex mtx;
   std::lock_guard<std::mutex> lck (mtx);
+  if (isOtherThreadInTeardown()) {
+    in_here = false;
+    return;
+  }
 
   //Make sure even throttled routines are stopped.
   while (getTauThreadFlag(tid).Tau_global_stackpos >= 0) {
@@ -1251,6 +1273,11 @@ extern "C" void Tau_profile_exit_all_threads()
   // because this function gets called from the preload shutdown (static
   // global destructor) make sure CUPTI processing is finished.
   Tau_flush_gpu_activity();
+  // Gate off all non-teardown threads before unwinding stacks and dumping
+  // profiles so unjoined runtime/worker threads cannot race with PAPI counter
+  // reads, profiler stack unwinds, or metadata XML serialization.
+  tauInTeardownThread = true;
+  tauIsDestroyed.store(true, std::memory_order_release);
   Tau_profile_exit_threads(0);
   Tau_shutdown();
 }
@@ -4047,8 +4074,10 @@ void Tau_destructor_trigger() {
 #ifdef TAU_ENABLE_LEVEL_ZERO
   TauL0DisableProfiling();
 #endif
-  // prevent any threads from handling their own exit
-  tauIsDestroyed = true;
+  // prevent any other threads from handling their own exit or mutating
+  // timers/metadata while this teardown thread unwinds and writes profiles
+  tauInTeardownThread = true;
+  tauIsDestroyed.store(true, std::memory_order_release);
 // First, make sure all thread timers have stopped
   Tau_profile_exit_all_threads();
 //#ifndef JAVA

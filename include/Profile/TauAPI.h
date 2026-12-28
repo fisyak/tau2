@@ -891,6 +891,8 @@ void Tau_enable_pthread_tracking(void);
 #ifdef __cplusplus
 bool Tau_is_pthread_tracking_enabled();
 bool Tau_is_current_pthread_ignored();
+bool Tau_is_destroyed();
+bool Tau_is_other_thread_in_teardown();
 #endif
 
 /**************************************************************************/

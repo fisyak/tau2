@@ -205,6 +205,15 @@ MetaDataRepo &Tau_metadata_getMetaData(int tid) {
   return *metadata[tid];
 }
 
+void Tau_metadata_snapshot(int tid, std::vector<std::pair<Tau_metadata_key, Tau_metadata_value_t*> > &out) {
+  std::lock_guard<std::mutex> lck(_map_mutex);
+  MetaDataRepo &repo = Tau_metadata_getMetaData(tid);
+  out.reserve(out.size() + repo.size());
+  for (MetaDataRepo::iterator it = repo.begin(); it != repo.end(); ++it) {
+    out.push_back(std::make_pair(it->first, it->second));
+  }
+}
+
 void MetaDataRepo::freeMetadata (Tau_metadata_value_t * tmv) {
   int i = 0;
   Tau_metadata_object_t *tmo = tmv->data.oval;
@@ -288,6 +297,9 @@ extern "C" void Tau_metadata_object_put(Tau_metadata_value_t* tmv, const char *n
 
 extern "C" void Tau_metadata_task(const char *name, const char *value, int tid) {
 #ifndef TAU_DISABLE_METADATA
+  if (Tau_is_other_thread_in_teardown()) {
+    return;
+  }
   // Protect TAU from itself
   TauInternalFunctionGuard protects_this_function;
 
@@ -1183,52 +1195,41 @@ static int writeMetaData(Tau_util_outputDevice *out, bool newline, int counter, 
     Tau_XML_writeAttribute(out, "Metric Name", RtsLayer::getCounterName(counter), newline);
   }
 
-  //printf("Writing metadata for %d, its map has %lu items\n", tid, Tau_metadata_getMetaData(tid).size());
   /*
-   * In order to support thread-specific metadata, we will need to aggregate
-   * the metadata which is common to all threads in this process (thread 0
-   * metadata, basically) with the thread-specific metata. If the current
-   * thread is 0, we have no aggregation to do.
+   * In order to support thread-specific metadata, we aggregate process-common
+   * metadata (thread 0) with thread-specific metadata. Snapshot under
+   * _map_mutex for both tid == 0 and tid != 0 into a stack-local std::map
+   * (not MetaDataRepo, whose destructor invokes Tau_destructor_trigger()) so
+   * concurrent inserts cannot race with XML serialization and no heap-allocated
+   * aggregator is leaked per profile file.
    */
-  //map<Tau_metadata_key,Tau_metadata_value_t*,Tau_Metadata_Compare> *localRepo = NULL;
-  MetaDataRepo *localRepo = NULL;
-  if (tid == 0) {
-    // just get a reference to thread 0 metadata
-    localRepo = &(Tau_metadata_getMetaData(tid));
-  } else {
-    // create a new aggregator
-    localRepo = new MetaDataRepo();
-	// copy all metadata from thread 0
+  std::map<Tau_metadata_key, Tau_metadata_value_t*, Tau_Metadata_Compare> localRepo;
+  {
     std::lock_guard<std::mutex> lck(_map_mutex);
-    for (MetaDataRepo::iterator it = Tau_metadata_getMetaData(0).begin(); it != Tau_metadata_getMetaData(0).end(); it++) {
-	  // DON'T copy the context metadata fields
-	  if (it->first.timer_context == NULL) {
-        //(*localRepo)[it->first] = it->second;
-        (*localRepo).insert(std::make_pair(it->first, it->second));
-	  }
-	}
- 	// overwrite with thread-specific data
-    for (MetaDataRepo::iterator it = Tau_metadata_getMetaData(tid).begin(); it != Tau_metadata_getMetaData(tid).end(); it++) {
-      //(*localRepo)[it->first] = it->second;
-      (*localRepo).insert(std::make_pair(it->first, it->second));
-	}
+    if (tid == 0) {
+      MetaDataRepo &repo0 = Tau_metadata_getMetaData(0);
+      for (MetaDataRepo::iterator it = repo0.begin(); it != repo0.end(); ++it) {
+        localRepo.insert(std::make_pair(it->first, it->second));
+      }
+    } else {
+      MetaDataRepo &repo0 = Tau_metadata_getMetaData(0);
+      for (MetaDataRepo::iterator it = repo0.begin(); it != repo0.end(); ++it) {
+        // DON'T copy the context metadata fields
+        if (it->first.timer_context == NULL) {
+          localRepo.insert(std::make_pair(it->first, it->second));
+        }
+      }
+      // overwrite with thread-specific data
+      MetaDataRepo &repoTid = Tau_metadata_getMetaData(tid);
+      for (MetaDataRepo::iterator it = repoTid.begin(); it != repoTid.end(); ++it) {
+        localRepo.insert(std::make_pair(it->first, it->second));
+      }
+    }
   }
-  /*
-  int thread0 = Tau_metadata_getMetaData(0).size();
-  int local = localRepo->size();
-  int threadi = Tau_metadata_getMetaData(tid).size();
-  */
 
   // write out the user-specified (some from TAU) attributes
-  int i = 0;
-  for (MetaDataRepo::iterator it = (*localRepo).begin(); it != (*localRepo).end(); it++) {
-  /*
-	if (it->first.timer_context == NULL) {
-      const char *name = it->first.name;
-      const char *value = it->second->data.cval;
-      Tau_XML_writeAttribute(out, name, value, newline);
-	} else {
-	*/
+  for (std::map<Tau_metadata_key, Tau_metadata_value_t*, Tau_Metadata_Compare>::iterator it = localRepo.begin();
+       it != localRepo.end(); ++it) {
 #ifndef TAU_SCOREP
       Tau_XML_writeAttribute(out, &(it->first), it->second, newline);
 #elif TAU_SCOREP_METADATA /* TAU_SCOREP */
@@ -1236,8 +1237,6 @@ static int writeMetaData(Tau_util_outputDevice *out, bool newline, int counter, 
         SCOREP_Tau_AddLocationProperty((it->first).name, it->second->data.cval);
       }
 #endif
-	//}
-	i++;
   }
   if (RtsLayer::myThread() == 0) {
       char tmpstr[4096];
@@ -1250,28 +1249,18 @@ static int writeMetaData(Tau_util_outputDevice *out, bool newline, int counter, 
 #endif
   }
 
-// can't do full delete, because the aggregation does not do deep copies. :(
-/* Don't delete the repo now! If Tau_dump() is called before exit, this will
- * erase all the metadata. */
-#if 0
-  if (tid == 0) {
-    localRepo->emptyRepo();
-  } else {
-  	delete localRepo;
-  }
-#endif
-
 #ifndef TAU_SCOREP
   Tau_util_output (out, "</metadata>%s", endl);
 #endif /* TAU_SCOREP */
-
-  /* free all the memory */
 
   return 0;
 }
 
 extern "C" void Tau_context_metadata(const char *name, const char *value) {
 #ifndef TAU_DISABLE_METADATA
+  if (Tau_is_other_thread_in_teardown()) {
+    return;
+  }
   // Protect TAU from itself
   TauInternalFunctionGuard protects_this_function;
 
@@ -1304,6 +1293,9 @@ extern "C" void Tau_context_metadata(const char *name, const char *value) {
 
 extern "C" void Tau_structured_metadata(const Tau_metadata_object_t *object, bool context) {
 #ifndef TAU_DISABLE_METADATA
+  if (Tau_is_other_thread_in_teardown()) {
+    return;
+  }
   // Protect TAU from itself
   TauInternalFunctionGuard protects_this_function;
 
@@ -1338,6 +1330,9 @@ extern "C" void Tau_structured_metadata(const Tau_metadata_object_t *object, boo
 
 extern "C" void Tau_phase_metadata(const char *name, const char *value) {
 #ifndef TAU_DISABLE_METADATA
+  if (Tau_is_other_thread_in_teardown()) {
+    return;
+  }
 #ifdef TAU_PROFILEPHASE
   // Protect TAU from itself
   TauInternalFunctionGuard protects_this_function;
@@ -1411,20 +1406,24 @@ int Tau_metadata_writeMetaData(FILE *fp, int counter, int tid) {
 Tau_util_outputDevice *Tau_metadata_generateMergeBuffer() {
   Tau_util_outputDevice *out = Tau_util_createBufferOutputDevice();
 
-  Tau_util_output(out,"%d%c", Tau_metadata_getMetaData(RtsLayer::myThread()).size(), '\0');
+  std::vector<std::pair<Tau_metadata_key, Tau_metadata_value_t*> > snapshot;
+  Tau_metadata_snapshot(RtsLayer::myThread(), snapshot);
 
-  for (MetaDataRepo::iterator it = Tau_metadata_getMetaData(RtsLayer::myThread()).begin(); it != Tau_metadata_getMetaData(RtsLayer::myThread()).end(); ++it) {
-    const char *name = it->first.name;
+  Tau_util_output(out,"%d%c", (int)snapshot.size(), '\0');
+
+  for (size_t i = 0; i < snapshot.size(); ++i) {
+    const char *name = snapshot[i].first.name;
+    Tau_metadata_value_t *val = snapshot[i].second;
     Tau_util_output(out,"%s%c", name, '\0');
-	switch (it->second->type) {
+	switch (val->type) {
 	  case TAU_METADATA_TYPE_STRING:
-        Tau_util_output(out,"%s%c", it->second->data.cval, '\0');
+        Tau_util_output(out,"%s%c", val->data.cval, '\0');
 		break;
 	  case TAU_METADATA_TYPE_INTEGER:
-        Tau_util_output(out,"%d%c", it->second->data.ival, '\0');
+        Tau_util_output(out,"%d%c", val->data.ival, '\0');
 		break;
 	  case TAU_METADATA_TYPE_DOUBLE:
-        Tau_util_output(out,"%f%c", it->second->data.dval, '\0');
+        Tau_util_output(out,"%f%c", val->data.dval, '\0');
 		break;
 	  case TAU_METADATA_TYPE_NULL:
         Tau_util_output(out,"NULL%c", '\0');

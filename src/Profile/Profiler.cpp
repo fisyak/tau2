@@ -1778,7 +1778,8 @@ extern "C" int Tau_profiler_initialization()
 }
 
 extern "C" int Tau_print_metadata_for_traces(int tid) {
-  MetaDataRepo *localRepo = &(Tau_metadata_getMetaData(tid));
+  std::vector<std::pair<Tau_metadata_key, Tau_metadata_value_t*> > snapshot;
+  Tau_metadata_snapshot(tid, snapshot);
   bool usePerfetto = false;
 
 #ifdef TAU_PERFETTO
@@ -1787,23 +1788,21 @@ extern "C" int Tau_print_metadata_for_traces(int tid) {
   }
 #endif
 
-  for (MetaDataRepo::iterator it = (*localRepo).begin(); it != (*localRepo).end(); it++) {
+  for (size_t i = 0; i < snapshot.size(); ++i) {
 #ifdef TAU_PERFETTO
     if (usePerfetto) {
-      const char* key = it->first.name;
-      const char* val = it->second->data.cval;
+      const char* key = snapshot[i].first.name;
+      const char* val = snapshot[i].second->data.cval;
       TauTracePerfettoMetadata(key, val, tid);
     } else 
 #endif	
     {
-      std::string metadata_str(std::string(it->first.name) + " | " + std::string(it->second->data.cval));
+      std::string metadata_str(std::string(snapshot[i].first.name) + " | " + std::string(snapshot[i].second->data.cval));
       Tau_trigger_userevent(metadata_str.c_str(), 1.0);
     }
   }
   return 0;
 }
-
-bool& Tau_is_destroyed(void);
 
 // Store profile data at the end of execution (when top level timer stops)
 extern "C" void finalizeCallSites_if_necessary();
@@ -1813,9 +1812,9 @@ int TauProfiler_StoreData(int tid)
   if(!TheSafeToDumpData()) {
     return -1;
   }
-  /* If TAU has already shut down and written data, return.
-   * This can happen if a thread outlives thread 0. */
-  if (RtsLayer::myThread() > 0 && Tau_is_destroyed()) {
+  /* If TAU has already entered process-wide teardown on another thread,
+   * return without writing profiles so worker threads cannot race with it. */
+  if (Tau_is_other_thread_in_teardown()) {
     return -1;
   }
 /*#ifdef TAU_ENABLE_ROCM
@@ -2038,6 +2037,10 @@ int TauProfiler_writeData(int tid, const char *prefix, bool increment, const cha
     DBLockGuard() { RtsLayer::LockDB(); }
     ~DBLockGuard() { RtsLayer::UnLockDB(); }
   } dbLock;
+
+  if (Tau_is_other_thread_in_teardown()) {
+    return -1;
+  }
 
   //If we haven't created any directories yet go ahead and keep checking until we have. Otherwise we may give up before initializing metrics
   static bool createdDirectories=false;

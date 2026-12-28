@@ -382,8 +382,6 @@ public:
     }
 };
 
-bool& Tau_is_destroyed(void);
-
 // If a thread exits through pthread_exit(), we will never return
 // to the tau_ptrhead_function() wrapper and could end up not stopping
 // the timer. We use a pthread cleanup function to handle stopping
