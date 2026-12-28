@@ -45,7 +45,16 @@ std::mutex OpenMPLayer::tauEnvmutex;
 std::mutex OpenMPLayer::tauRegistermutex;
 
 thread_local int _tau_thread_id = -1;
+thread_local bool _in_register_thread = false;
 atomic<int> _thread_count{0};
+
+namespace {
+struct OpenMPRegisterReentryGuard {
+  bool &flag;
+  explicit OpenMPRegisterReentryGuard(bool &f) : flag(f) { flag = true; }
+  ~OpenMPRegisterReentryGuard() { flag = false; }
+};
+} // namespace
 
 ////////////////////////////////////////////////////////////////////////
 // RegisterThread() should be called before any profiling routines are
@@ -56,10 +65,13 @@ atomic<int> _thread_count{0};
 ////////////////////////////////////////////////////////////////////////
 int OpenMPLayer::RegisterThread(void)
 {
-  /* There's some circular recursion going on...*/
-  static bool avoid_reentry = false;
-  if (avoid_reentry == true) return 0;
 #ifdef TAU_OPENMP
+  /* Guard against per-thread circular recursion (e.g., if insideTAU or
+   * thread creation re-enters GetTauThreadId() on the same thread before
+   * _tau_thread_id is assigned). */
+  if (_in_register_thread) {
+    return (_tau_thread_id >= 0) ? _tau_thread_id : 0;
+  }
 
   /* We have to lock here and use the unsafe thread creation routine
    * Using the safe creation routine generates a call to GetTauThreadId()
@@ -67,36 +79,31 @@ int OpenMPLayer::RegisterThread(void)
    * the thread again */
   // if this thread has not been registered, then it does not have a TLS value for the ID
   if (_tau_thread_id == -1) {
-    /* This is temporary, just in case we re-enter this function.
-     * Technically, it's a race condition on _thread_count, but this
-     * code only really matters when thread 0 is initializing.  The
-     * call two lines later to Initialize() will call this function,
-     * and a single thread can get registered twice. */
-    if (_thread_count == 0) {
-        _tau_thread_id = 0;
-        avoid_reentry = true;
-    }
-    /* end temporary settings */
-    Tau_global_incr_insideTAU();
     {
-        if (_thread_count > 0) {
-            const std::lock_guard<std::mutex> lock(tauRegistermutex);
-            /* Process is already locked, call the unsafe thread creation routine. */
-            _tau_thread_id = RtsLayer::_createThread();
-        } else {
-            _tau_thread_id = 0;
+      OpenMPRegisterReentryGuard reentry_guard(_in_register_thread);
+      // Atomically claim the thread slot before entering insideTAU/locks.
+      // Only the single thread winning slot 0 gets _tau_thread_id = 0,
+      // preventing two concurrently starting threads from sharing tid 0.
+      const int prev_count = _thread_count.fetch_add(1, std::memory_order_acq_rel);
+      if (prev_count == 0) {
+        _tau_thread_id = 0;
+      }
+      {
+        TauInternalFunctionGuard protects_this_function;
+        if (prev_count > 0) {
+          const std::lock_guard<std::mutex> lock(tauRegistermutex);
+          /* Process is already locked, call the unsafe thread creation routine. */
+          _tau_thread_id = RtsLayer::_createThread();
         }
-        _thread_count = _thread_count + 1;
+      }
     }
-    Tau_global_decr_insideTAU();
-	// TAU may not be done initializing yet! So don't start the timer for thread 0
-	if (_tau_thread_id > 0)
+    // TAU may not be done initializing yet! So don't start the timer for thread 0
+    if (_tau_thread_id > 0) {
       Tau_create_top_level_timer_if_necessary_task(_tau_thread_id);
+    }
   }
-  avoid_reentry = false;
   return _tau_thread_id;
 #else /* TAU_OPENMP */
-  avoid_reentry = false;
   return 0;
 #endif /* TAU_OPENMP */
 }
@@ -118,7 +125,10 @@ int OpenMPLayer::GetTauThreadId(void)
 #ifdef TAU_OPENMP
   // if this thread has not been registered, then it does not have a TLS value for the ID
   if (_tau_thread_id == -1) {
-      RtsLayer::RegisterThread();
+    if (_in_register_thread) {
+      return 0;
+    }
+    RtsLayer::RegisterThread();
   }
   return _tau_thread_id;
 #else
