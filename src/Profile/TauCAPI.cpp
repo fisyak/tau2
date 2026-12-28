@@ -183,6 +183,26 @@ struct Tau_thread_status_flags {
   int Tau_is_thread_fake_for_task_api = 0;
   int Tau_fake_thread_uses_cpu_metric = 0;
   int lightsOut = 0;
+  std::atomic<int> in_timer_op{0};
+};
+
+/* Single-writer per-thread RAII marker indicating a non-teardown thread is
+ * actively mutating its own timer stack. Uses relaxed load + release store
+ * (no atomic RMW / fence on the hot path) paired with Tau_quiesce_worker_timer_ops()
+ * at process-wide teardown so Tau_profile_exit_threads(0) never unwinds a
+ * worker's Tau_global_stack while that worker is still mid-Start/mid-Stop. */
+struct TauTimerOpGuard {
+  std::atomic<int> *slot;
+  TauTimerOpGuard(std::atomic<int> &s, bool active) : slot(active ? &s : NULL) {
+    if (slot) {
+      slot->store(slot->load(std::memory_order_relaxed) + 1, std::memory_order_release);
+    }
+  }
+  ~TauTimerOpGuard() {
+    if (slot) {
+      slot->store(slot->load(std::memory_order_relaxed) - 1, std::memory_order_release);
+    }
+  }
 };
 //#endif
 
@@ -561,6 +581,10 @@ static void Tau_start_timer_impl(void *functionInfo, int phase, int tid, bool re
 
   // Protect TAU from itself
   TauInternalFunctionGuard protects_this_function;
+  Tau_thread_status_flags& flags = getTauThreadFlag(tid);
+  TauTimerOpGuard timer_op_guard(
+      flags.in_timer_op, !tauInTeardownThread && !flags.Tau_is_thread_fake_for_task_api);
+  if (isOtherThreadInTeardown()) return;
   // Hoist once: env_ebs_enabled is an init-time constant
   const int ebs_enabled = TauEnv_get_ebs_enabled();
 
@@ -623,8 +647,6 @@ static void Tau_start_timer_impl(void *functionInfo, int phase, int tid, bool re
 #ifdef TAU_SCOREP
   SCOREP_Tau_EnterRegion(fi->GetFunctionId());
 #endif
-
-  Tau_thread_status_flags& flags = getTauThreadFlag(tid);
 
   flags.Tau_global_stackpos++; /* push */
 
@@ -766,6 +788,9 @@ extern "C" void Tau_lite_start_timer(void *functionInfo, int phase)
     int tid = RtsLayer::myThread();
     // Cache the per-thread flags reference once to avoid repeated TLS resolution.
     Tau_thread_status_flags& flags = getTauThreadFlag(tid);
+    TauTimerOpGuard timer_op_guard(
+        flags.in_timer_op, !tauInTeardownThread && !flags.Tau_is_thread_fake_for_task_api);
+    if (isOtherThreadInTeardown()) return;
     // move the stack pointer
     //printf("Incrementing stack pointer at 521 for tid:%d\n",tid);
     flags.Tau_global_stackpos++; /* push */
@@ -870,6 +895,10 @@ extern "C" void Tau_stop_timer(void *function_info, int tid ) {
 
   // Protect TAU from itself
   TauInternalFunctionGuard protects_this_function;
+  Tau_thread_status_flags& flags = getTauThreadFlag(tid);
+  TauTimerOpGuard timer_op_guard(
+      flags.in_timer_op, !tauInTeardownThread && !flags.Tau_is_thread_fake_for_task_api);
+  if (isOtherThreadInTeardown()) return;
   const int ebs_enabled = TauEnv_get_ebs_enabled();
 
 #ifdef TAU_UNWIND
@@ -946,9 +975,6 @@ extern "C" void Tau_stop_timer(void *function_info, int tid ) {
 #ifdef TAU_SCOREP
   SCOREP_Tau_ExitRegion(fi->GetFunctionId());
 #endif
-
-  // Cache the per-thread flags reference once (see getTauThreadFlag caching rationale in start_timer)
-  Tau_thread_status_flags& flags = getTauThreadFlag(tid);
 
   if (flags.Tau_global_stackpos < 0) {
 #ifndef TAU_WINDOWS
@@ -1064,6 +1090,10 @@ extern "C" void Tau_lite_stop_timer(void *function_info)
     TauInternalFunctionGuard protects_this_function;
 
     int tid = RtsLayer::myThread();
+    Tau_thread_status_flags& flags = getTauThreadFlag(tid);
+    TauTimerOpGuard timer_op_guard(
+        flags.in_timer_op, !tauInTeardownThread && !flags.Tau_is_thread_fake_for_task_api);
+    if (isOtherThreadInTeardown()) return;
     double timeStamp[TAU_MAX_COUNTERS] = { 0 };
     double delta[TAU_MAX_COUNTERS] = { 0 };
     RtsLayer::getUSecD(tid, timeStamp);
@@ -1261,6 +1291,43 @@ extern "C" void Tau_profile_exit_most_threads()
   // DO NOT call Tau_shutdown() - thread 0 is still active
 }
 
+static void Tau_quiesce_worker_timer_ops(void)
+{
+  std::vector<Tau_thread_status_flags *> snapshot;
+  {
+    std::lock_guard<std::mutex> guard(CAPIVectorMutex);
+    snapshot.assign(TheCAPIThreadList().begin(), TheCAPIThreadList().end());
+  }
+  if (snapshot.size() <= 1) {
+    return;
+  }
+  const int self_tid = RtsLayer::tryThreadId();
+#ifndef TAU_WINDOWS
+  /* Brief drain so any worker that passed the initial teardown check just
+   * before tauIsDestroyed became visible either publishes in_timer_op > 0 or
+   * finishes its short timer operation. */
+  usleep(200);
+#endif
+  for (int attempt = 0; attempt < 500; ++attempt) {
+    bool any_active = false;
+    for (size_t i = 0; i < snapshot.size(); ++i) {
+      if (static_cast<int>(i) == self_tid || snapshot[i] == NULL) {
+        continue;
+      }
+      if (snapshot[i]->in_timer_op.load(std::memory_order_acquire) > 0) {
+        any_active = true;
+        break;
+      }
+    }
+    if (!any_active) {
+      return;
+    }
+#ifndef TAU_WINDOWS
+    usleep(100);
+#endif
+  }
+}
+
 extern "C" void Tau_profile_exit_all_threads()
 {
   /* Set up an atomic flag to make sure we only do this once,
@@ -1277,7 +1344,8 @@ extern "C" void Tau_profile_exit_all_threads()
   // profiles so unjoined runtime/worker threads cannot race with PAPI counter
   // reads, profiler stack unwinds, or metadata XML serialization.
   tauInTeardownThread = true;
-  tauIsDestroyed.store(true, std::memory_order_release);
+  tauIsDestroyed.store(true, std::memory_order_seq_cst);
+  Tau_quiesce_worker_timer_ops();
   Tau_profile_exit_threads(0);
   Tau_shutdown();
 }
@@ -4077,7 +4145,8 @@ void Tau_destructor_trigger() {
   // prevent any other threads from handling their own exit or mutating
   // timers/metadata while this teardown thread unwinds and writes profiles
   tauInTeardownThread = true;
-  tauIsDestroyed.store(true, std::memory_order_release);
+  tauIsDestroyed.store(true, std::memory_order_seq_cst);
+  Tau_quiesce_worker_timer_ops();
 // First, make sure all thread timers have stopped
   Tau_profile_exit_all_threads();
 //#ifndef JAVA

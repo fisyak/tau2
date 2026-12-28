@@ -35,6 +35,7 @@
 #include <Profile/TauInit.h>
 #include <Profile/TauBfd.h>
 
+#include <atomic>
 #include <vector>
 #include <mutex>
 
@@ -171,10 +172,56 @@ void updateHashTable(unsigned long addr, const char *funcname)
 
 extern "C" void Tau_profile_exit_all_threads(void);
 
-static int executionFinished = 0;
+static std::atomic<int> executionFinished{0};
+static std::atomic<bool> compGnuInitialized{false};
+static std::once_flag compGnuInitOnce;
+static thread_local bool tlInCompGnuInit = false;
+static thread_local bool tlCompGnuReady = false;
+
+void runOnExit();
+
+static void compGnuInitOnceFn()
+{
+  struct CompGnuInitReentryGuard {
+    bool &flag;
+    explicit CompGnuInitReentryGuard(bool &f) : flag(f) { flag = true; }
+    ~CompGnuInitReentryGuard() { flag = false; }
+  } init_guard(tlInCompGnuInit);
+
+  Tau_init_initializeTAU();
+
+  {
+    TauInternalFunctionGuard protects_this_region;
+    tau_bfd_handle_t bfdUnitHandle = Tau_bfd_getDefaultUnit();
+    issueBfdWarningIfNecessary();
+
+    // Create hashtable entries for all symbols in the executable
+    // via a fast scan of the executable's symbol table.
+    // It makes sense to load the entire symbol table because all
+    // symbols in the executable are likely to be encountered
+    // during the run
+    Tau_bfd_processBfdExecInfo(bfdUnitHandle, updateHashTable);
+
+    TheUsingCompInst() = 1;
+
+    // For UPC: Initialize the node
+    if (RtsLayer::myNode() == -1) {
+      TAU_PROFILE_SET_NODE(0);
+    }
+
+    // we register this here at the end so that it is called
+    // before the VT objects are destroyed.  Objects are destroyed and atexit targets are
+    // called in the opposite order in which they are created and registered.
+    // Note: This doesn't work work VT with MPI, they re-register their atexit routine
+    //       During MPI_Init.
+    atexit(runOnExit);
+  }
+  compGnuInitialized.store(true, std::memory_order_release);
+}
+
 void runOnExit()
 {
-  executionFinished = 1;
+  executionFinished.store(1, std::memory_order_release);
   Tau_profile_exit_all_threads();
 
   // Guard internal hash-table and BFD cleanup without holding insideTAU
@@ -253,17 +300,34 @@ void profile_func_exit(void*, void*);
 
 void __cyg_profile_func_enter(void* func, void* callsite)
 {
-  static bool gnu_init = true;
   HashNode * node;
-  /* This is the entry point into TAU from PDT-instrumented C++ codes, so
+  /* This is the entry point into TAU from compiler-instrumented codes, so
    * make sure that TAU is ready to go before doing anything else! */
 
-  // Don't profile if we're done executing or still initializing
-  if (executionFinished || Tau_init_initializingTAU() || Tau_get_inside_initialize()) return;
+  // Don't profile if we're done executing or re-entering on the initializing thread.
+  if (__builtin_expect(
+          executionFinished.load(std::memory_order_relaxed) || tlInCompGnuInit, 0)) {
+    return;
+  }
 
-  static int do_this_once = Tau_init_initializeTAU();
+  // Serialize one-time TAU + BFD initialization so concurrently starting threads
+  // (e.g. OpenMP cold-start inside #pragma omp parallel) wait for init instead
+  // of seeing global Tau_init_initializingTAU() == 1 and dropping early timers.
+  // Once initialized, tlCompGnuReady avoids any atomic acquire on the hot path.
+  if (__builtin_expect(!tlCompGnuReady, 0)) {
+    if (!compGnuInitialized.load(std::memory_order_acquire)) {
+#ifdef TAU_USE_TLS
+      // Do not trigger Comp_gnu init mid-way through an external TAU internal/init
+      // call on this thread; wait until normal user execution enters.
+      if (Tau_global_get_insideTAU() > 0) return;
+#endif
+      std::call_once(compGnuInitOnce, compGnuInitOnceFn);
+    }
+    tlCompGnuReady = true;
+  }
 
-  // Don't profile TAU internals. This also prevents reentrancy.
+  // Don't profile if another external path is still initializing or inside TAU.
+  if (Tau_init_initializingTAU() || Tau_get_inside_initialize()) return;
   if (Tau_global_get_insideTAU() > 0) return;
 
 
@@ -318,35 +382,6 @@ void __cyg_profile_func_enter(void* func, void* callsite)
 
     // Get BFD handle
     tau_bfd_handle_t bfdUnitHandle = Tau_bfd_getDefaultUnit();
-
-    if (gnu_init) {
-      gnu_init = false;
-
-      Tau_init_initializeTAU();
-
-      issueBfdWarningIfNecessary();
-
-      // Create hashtable entries for all symbols in the executable
-      // via a fast scan of the executable's symbol table.
-      // It makes sense to load the entire symbol table because all
-      // symbols in the executable are likely to be encountered
-      // during the run
-      Tau_bfd_processBfdExecInfo(bfdUnitHandle, updateHashTable);
-
-      TheUsingCompInst() = 1;
-
-      // For UPC: Initialize the node
-      if (RtsLayer::myNode() == -1) {
-        TAU_PROFILE_SET_NODE(0);
-      }
-
-      // we register this here at the end so that it is called
-      // before the VT objects are destroyed.  Objects are destroyed and atexit targets are
-      // called in the opposite order in which they are created and registered.
-      // Note: This doesn't work work VT with MPI, they re-register their atexit routine
-      //       During MPI_Init.
-      atexit(runOnExit);
-    }
 
     // Start the timer if it's not an excluded function
     if (!node->fi) {
@@ -462,10 +497,17 @@ void __cyg_profile_func_exit(void* func, void* callsite)
 {
   // These checks must be done before anything else.
 
-  // Don't profile if we're done executing.
-  if (executionFinished) return;
+  // Don't profile if we're done executing or still initializing.
+  if (__builtin_expect(
+          executionFinished.load(std::memory_order_relaxed) || tlInCompGnuInit, 0)) {
+    return;
+  }
+  if (__builtin_expect(!tlCompGnuReady, 0)) {
+    if (!compGnuInitialized.load(std::memory_order_acquire)) return;
+    tlCompGnuReady = true;
+  }
 
-  // Don't profile if we're still initializing.
+  // Don't profile if we're still initializing externally.
   if (Tau_init_initializingTAU()) return;
 
   // Don't profile if we're done initializing but have yet to return from the init function
