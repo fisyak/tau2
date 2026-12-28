@@ -2552,6 +2552,45 @@ else
       #e.g. see compliation of mpi.c. So do not attempt to modify it simply
       #by placing the output to "a.out".
 
+     # Apply selective-instrumentation exclude lists for GNU -finstrument-functions
+     # (shared by both compile-only -c and single-step compile+link invocations).
+     apply_gnu_compinst_exclude_list() {
+         if [ `echo $optCompInstOption | grep finstrument-functions | wc -l ` != 0 ]; then
+             echoIfDebug "Has GNU CompInst option"
+             if [ "x$tauSelectFile" != "x" ] && ( [ "x$TAUCOMP" == "xclang" ] || echo "$optCompInstOption" | grep -q "finstrument-functions-after-inlining" ) ; then
+                # LLVM/clang-based compilers have no GNU exclude list; only TAU's LLVM plugin applies function lists
+                if ( [ "$tau_llvm_plugin_missing" = "yes" ] || [ "x$TAUCOMP" != "xclang" ] ) && [ "x$selectFuncListWarned" = "x" ] && \
+                   grep -Eqs '^[[:space:]]*BEGIN_(EXCLUDE|INCLUDE)_LIST' "$tauSelectFile"; then
+                  echo "Warning: function lists in the select file are not applied at compile time"
+                  echo "  with LLVM/clang compiler instrumentation; use TAU_SELECT_FILE at run time instead."
+                  selectFuncListWarned=yes
+                fi
+             elif [ "x$tauSelectFile" != "x" ] ; then
+                # Drop leading whitespace and comment/blank lines, unquote "entries", and drop
+                # wildcard entries (# and ?): GNU's exclude list only takes literal names.
+                optExcludeFuncsList=$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^#/d' -e '/^$/d' "$tauSelectFile" | \
+                  sed -n '/^BEGIN_EXCLUDE_LIST$/,/^END_EXCLUDE_LIST$/p' | \
+                  grep -v '^BEGIN_EXCLUDE_LIST$\|^END_EXCLUDE_LIST$' | \
+                  sed -e 's/^"\([^"]*\)".*/\1/' | \
+                  grep -v '[#?]' | \
+                  tr '\n' ',' | \
+                  sed 's/,$//')
+                #Gnu does not match function signatures reliably. Use a minimal token instead
+                optExcludeFuncsList=$(echo "$optExcludeFuncsList" | sed -E 's/\([^)]*\)//g')
+             fi
+             if [ "x$optExcludeFuncsList" != "x" ]; then
+               optExcludeFuncs="-finstrument-functions-exclude-function-list='$optExcludeFuncsList'"
+               case " $optCompInstOption " in
+                 *"-finstrument-functions-exclude-function-list="*) ;;
+                 *)
+                   optCompInstOption="$optExcludeFuncs $optCompInstOption"
+                   echoIfDebug "$optCompInstOption=$optCompInstOption"
+                   ;;
+               esac
+             fi
+         fi
+     }
+
      # Compile-only: output file(s) are determined by the caller (-c flag present).
      # Instrument and compile each file directly; no separate link step is needed.
      if [ $isForCompilation == $TRUE ]; then
@@ -2592,41 +2631,8 @@ else
            if [ $optCompInst == $TRUE ]; then
           	  determine_compinst_usage "${arrTau[$tempCounter]}"
          	if [ "$useCompInst" = yes ]; then
-                   if [ `echo $optCompInstOption | grep finstrument-functions | wc -l ` != 0 ]; then
-                       echoIfDebug "Has GNU CompInst option"
-		     if [ "x$tauSelectFile" != "x" ] && ( [ "x$TAUCOMP" == "xclang" ] || echo "$optCompInstOption" | grep -q "finstrument-functions-after-inlining" ) ; then
-                        # LLVM/clang-based compilers have no GNU exclude list; only TAU's LLVM plugin applies function lists
-                        if ( [ "$tau_llvm_plugin_missing" = "yes" ] || [ "x$TAUCOMP" != "xclang" ] ) && [ "x$selectFuncListWarned" = "x" ] && \
-                           grep -Eqs '^[[:space:]]*BEGIN_(EXCLUDE|INCLUDE)_LIST' "$tauSelectFile"; then
-                          echo "Warning: function lists in the select file are not applied at compile time"
-                          echo "  with LLVM/clang compiler instrumentation; use TAU_SELECT_FILE at run time instead."
-                          selectFuncListWarned=yes
-                        fi
-		     elif [ "x$tauSelectFile" != "x" ] ; then
-                        # Drop leading whitespace and comment/blank lines, unquote "entries", and drop
-                        # wildcard entries (# and ?): GNU's exclude list only takes literal names.
-                        optExcludeFuncsList=$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^#/d' -e '/^$/d' "$tauSelectFile" | \
-                          sed -n '/^BEGIN_EXCLUDE_LIST$/,/^END_EXCLUDE_LIST$/p' | \
-                          grep -v '^BEGIN_EXCLUDE_LIST$\|^END_EXCLUDE_LIST$' | \
-                          sed -e 's/^"\([^"]*\)".*/\1/' | \
-                          grep -v '[#?]' | \
-                          tr '\n' ',' | \
-                          sed 's/,$//')
-			#Gnu does not match function signatures reliably. Use a minimal token instead
-                        optExcludeFuncsList=$(echo "$optExcludeFuncsList" | sed -E 's/\([^)]*\)//g')
-                     fi
-                     if [ "x$optExcludeFuncsList" != "x" ]; then
-                       optExcludeFuncs="-finstrument-functions-exclude-function-list='$optExcludeFuncsList'"
-                       case " $optCompInstOption " in
-                         *"-finstrument-functions-exclude-function-list="*) ;;
-                         *)
-                           optCompInstOption="$optExcludeFuncs $optCompInstOption"
-                           echoIfDebug "$optCompInstOption=$optCompInstOption"
-                           ;;
-                       esac
-                     fi
-                   fi
-	
+                   apply_gnu_compinst_exclude_list
+
 		   if [ "x$TAUCOMP" == "xclang" ]; then
 		       apply_llvm_plugin_compinst
 		       if [ $? -ne 0 ]; then
@@ -2710,6 +2716,7 @@ else
               if [ $optCompInst == $TRUE ]; then
           	determine_compinst_usage "${arrTau[$tempCounter]}"
           	if [ "x$useCompInst" = "xyes" ]; then
+                    apply_gnu_compinst_exclude_list
           	    extraopt=$optCompInstOption
                     if [ $groupType == $group_f_F  ] && [ "x$TAUCOMP" != "xclang" ]; then
                          set_fortran_compinst_extraopt "$optCompInstFortranOption"
