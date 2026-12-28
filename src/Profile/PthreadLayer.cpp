@@ -26,6 +26,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <atomic>
 
 #ifdef TAU_GPU
 #include <Profile/TauGpu.h>
@@ -67,6 +68,94 @@ pthread_key_t PthreadLayer::tauPthreadId;
 pthread_mutex_t PthreadLayer::tauThreadcountMutex;
 pthread_mutex_t PthreadLayer::tauDBMutex;
 pthread_mutex_t PthreadLayer::tauEnvMutex;
+
+// Registry of pthreads explicitly ignored by tau_pthread_create_wrapper()
+// (e.g., OpenMPI/PMIx/UCX daemon threads spawned while pthread tracking is
+// disabled during PMPI_Init*/PMPI_Session_init, or internal TAU helper
+// threads). Pure leaf mutex over fixed .bss storage (zero heap allocation,
+// zero dynamic TLS access) so queries cannot deadlock with _dl_load_lock or
+// TAU locks.
+static pthread_mutex_t tauIgnoredPthreadsMutex = PTHREAD_MUTEX_INITIALIZER;
+static constexpr size_t TAU_MAX_IGNORED_PTHREADS = 4096;
+static pthread_t tauIgnoredPthreads[TAU_MAX_IGNORED_PTHREADS];
+static bool tauIgnoredPthreadsOccupied[TAU_MAX_IGNORED_PTHREADS] = {false};
+static size_t tauIgnoredPthreadsHighWater = 0;
+static bool tauIgnoredPthreadsOverflowWarned = false;
+static std::atomic<size_t> tauIgnoredPthreadsCount{0};
+
+void PthreadLayer::markThreadIgnored(pthread_t thread)
+{
+  bool warn_overflow = false;
+  pthread_mutex_lock(&tauIgnoredPthreadsMutex);
+  size_t first_free = TAU_MAX_IGNORED_PTHREADS;
+  for (size_t i = 0; i < tauIgnoredPthreadsHighWater; ++i) {
+    if (tauIgnoredPthreadsOccupied[i]) {
+      if (pthread_equal(tauIgnoredPthreads[i], thread)) {
+        pthread_mutex_unlock(&tauIgnoredPthreadsMutex);
+        return;
+      }
+    } else if (first_free == TAU_MAX_IGNORED_PTHREADS) {
+      first_free = i;
+    }
+  }
+  if (first_free == TAU_MAX_IGNORED_PTHREADS &&
+      tauIgnoredPthreadsHighWater < TAU_MAX_IGNORED_PTHREADS) {
+    first_free = tauIgnoredPthreadsHighWater++;
+  }
+  if (first_free < TAU_MAX_IGNORED_PTHREADS) {
+    tauIgnoredPthreads[first_free] = thread;
+    tauIgnoredPthreadsOccupied[first_free] = true;
+    tauIgnoredPthreadsCount.fetch_add(1, std::memory_order_release);
+  } else if (!tauIgnoredPthreadsOverflowWarned) {
+    tauIgnoredPthreadsOverflowWarned = true;
+    warn_overflow = true;
+  }
+  pthread_mutex_unlock(&tauIgnoredPthreadsMutex);
+  if (warn_overflow) {
+    TAU_VERBOSE("TAU: ignored-pthread registry full (%zu entries); additional ignored threads may not be suppressed\n",
+                TAU_MAX_IGNORED_PTHREADS);
+  }
+}
+
+void PthreadLayer::unmarkThreadIgnored(pthread_t thread)
+{
+  if (tauIgnoredPthreadsCount.load(std::memory_order_acquire) == 0) {
+    return;
+  }
+  pthread_mutex_lock(&tauIgnoredPthreadsMutex);
+  for (size_t i = 0; i < tauIgnoredPthreadsHighWater; ++i) {
+    if (tauIgnoredPthreadsOccupied[i] &&
+        pthread_equal(tauIgnoredPthreads[i], thread)) {
+      tauIgnoredPthreadsOccupied[i] = false;
+      tauIgnoredPthreadsCount.fetch_sub(1, std::memory_order_release);
+      while (tauIgnoredPthreadsHighWater > 0 &&
+             !tauIgnoredPthreadsOccupied[tauIgnoredPthreadsHighWater - 1]) {
+        --tauIgnoredPthreadsHighWater;
+      }
+      break;
+    }
+  }
+  pthread_mutex_unlock(&tauIgnoredPthreadsMutex);
+}
+
+bool PthreadLayer::isCurrentThreadIgnored(void)
+{
+  if (tauIgnoredPthreadsCount.load(std::memory_order_acquire) == 0) {
+    return false;
+  }
+  pthread_t self = pthread_self();
+  bool found = false;
+  pthread_mutex_lock(&tauIgnoredPthreadsMutex);
+  for (size_t i = 0; i < tauIgnoredPthreadsHighWater; ++i) {
+    if (tauIgnoredPthreadsOccupied[i] &&
+        pthread_equal(tauIgnoredPthreads[i], self)) {
+      found = true;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&tauIgnoredPthreadsMutex);
+  return found;
+}
 
 ////////////////////////////////////////////////////////////////////////
 // RegisterThread() should be called before any profiling routines are
@@ -148,6 +237,18 @@ void Tau_pthread_fork_after(void) {
 }
 
 extern "C"
+void Tau_pthread_fork_child(void) {
+  // Parent daemon threads do not survive fork(); reset the ignored-pthread
+  // table and leaf mutex in the child so recycled pthread_t values cannot
+  // inherit stale ignored entries or a locked mutex state.
+  pthread_mutex_init(&tauIgnoredPthreadsMutex, NULL);
+  memset(tauIgnoredPthreadsOccupied, 0, sizeof(tauIgnoredPthreadsOccupied));
+  tauIgnoredPthreadsHighWater = 0;
+  tauIgnoredPthreadsOverflowWarned = false;
+  tauIgnoredPthreadsCount.store(0, std::memory_order_release);
+}
+
+extern "C"
 void pthread_init_once(void)
 {
   pthread_key_create(&PthreadLayer::tauPthreadId, &PthreadLayer::delete_wrapper_flags_key);
@@ -157,7 +258,7 @@ void pthread_init_once(void)
   // FIXME: This is completely unrelated to PthreadLayer
   pthread_key_create(&wrapper_flags_key, NULL);
   // Register handler to disable sample processing during fork
-  pthread_atfork(Tau_pthread_fork_before, Tau_pthread_fork_after, NULL);
+  pthread_atfork(Tau_pthread_fork_before, Tau_pthread_fork_after, Tau_pthread_fork_child);
 }
 
 int PthreadLayer::InitializeThreadData(void)
@@ -336,6 +437,10 @@ void * tau_pthread_function(void *arg)
   void * ret = NULL;
   tau_pthread_pack * pack = (tau_pthread_pack*)arg;
 
+  // Clear any stale ignored-pthread entry if glibc reused the pthread_t of
+  // an earlier exited daemon thread.
+  PthreadLayer::unmarkThreadIgnored(pthread_self());
+
   // In the case of a detached thread, the thread could reach this point
   // after TAU has shut down, in which case we just call the wrapped function
   // and skip the TAU parts.
@@ -409,7 +514,11 @@ int tau_pthread_create_wrapper(pthread_create_p pthread_create_call,
   // without any wrapping.  Intercepting internal utility threads causes recursive static
   // initialization and a __cxa_guard_acquire / recursive_init_error abort.
   if (Tau_global_get_insideTAU() > 0) {
-    return pthread_create_call(threadp, attr, start_routine, arg);
+    int retval = pthread_create_call(threadp, attr, start_routine, arg);
+    if (retval == 0 && threadp != NULL && start_routine != tau_pthread_function) {
+      PthreadLayer::markThreadIgnored(*threadp);
+    }
+    return retval;
   }
 
   TauInternalFunctionGuard protects_this_function;
@@ -443,18 +552,22 @@ int tau_pthread_create_wrapper(pthread_create_p pthread_create_call,
 
   int retval;
 
+  bool tracking_disabled = !Tau_is_pthread_tracking_enabled();
+  bool parent_ignored = PthreadLayer::isCurrentThreadIgnored();
 #ifdef TAU_USE_OMPT_5_0
-  bool ignore_thread = !Tau_is_pthread_tracking_enabled() || start_routine == after_ompt_init_thread_fn;
+  bool explicitly_ignored = tracking_disabled || parent_ignored ||
+                            start_routine == after_ompt_init_thread_fn;
 #else
-  bool ignore_thread = !Tau_is_pthread_tracking_enabled();
+  bool explicitly_ignored = tracking_disabled || parent_ignored;
 #endif
+  bool ignore_thread = explicitly_ignored;
 
 #ifdef TAU_GPU
 /* This is needed so that TauGpu.cpp can let the rest of TAU know that
  * it has been initialized.  PthreadLayer.cpp needs to know whether
  * CUDA/CUPTI has been initialized (for GPU timestamps) - if it starts before
  * TAU is initialized, then we could have problems.  This prevents that. */
-  ignore_thread = !Tau_gpu_initialized() || !Tau_is_pthread_tracking_enabled();
+  ignore_thread = ignore_thread || !Tau_gpu_initialized();
 #endif
 
 #ifdef TAU_SHMEM
@@ -482,6 +595,9 @@ int tau_pthread_create_wrapper(pthread_create_p pthread_create_call,
      !Tau_init_check_initialized() || ignore_thread) {
     // Another wrapper has already intercepted the call so just pass through
     retval = pthread_create_call(threadp, attr, start_routine, arg);
+    if (retval == 0 && threadp != NULL && !(*wrapped) && explicitly_ignored) {
+      PthreadLayer::markThreadIgnored(*threadp);
+    }
   } else {
 
   /* This block of code is helpful in finding pthread bombs. If a code is
@@ -524,11 +640,14 @@ int tau_pthread_create_wrapper(pthread_create_p pthread_create_call,
     TAU_PROFILE_TIMER(timer, "pthread_create", "", TAU_DEFAULT);
     TAU_PROFILE_START(timer);
     retval = pthread_create_call(threadp, attr, tau_pthread_function, (void*)pack); // 0
+    if (retval == 0 && threadp != NULL) {
+      PthreadLayer::unmarkThreadIgnored(*threadp);
+    }
     TAU_PROFILE_STOP(timer);
     *wrapped = false;
-	if (destroy_attr) {
-	    pthread_attr_destroy(&tmp);
-	}
+  }
+  if (destroy_attr) {
+    pthread_attr_destroy(&tmp);
   }
   return retval;
 }
@@ -541,7 +660,11 @@ int tau_pthread_join_wrapper(pthread_join_p pthread_join_call,
   // callbacks invoked during TauProfiler_StoreData / teardown), pass through
   // without starting or stopping a re-entrant timer on the unwinding stack.
   if (Tau_global_get_insideTAU() > 0) {
-    return pthread_join_call(thread, retval);
+    int ret = pthread_join_call(thread, retval);
+    if (ret == 0) {
+      PthreadLayer::unmarkThreadIgnored(thread);
+    }
+    return ret;
   }
 
   TauInternalFunctionGuard protects_this_function;
@@ -566,6 +689,9 @@ int tau_pthread_join_wrapper(pthread_join_p pthread_join_call,
     ret = pthread_join_call(thread, retval);
     TAU_PROFILE_STOP(timer);
     *wrapped = false;
+  }
+  if (ret == 0) {
+    PthreadLayer::unmarkThreadIgnored(thread);
   }
   return ret;
 }

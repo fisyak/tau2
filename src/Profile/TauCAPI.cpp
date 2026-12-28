@@ -1374,26 +1374,43 @@ long tau_gettid(void) {
 #define tau_gettid() syscall(SYS_gettid)
 #endif
 bool validate_thread() {
+    if (!Tau_is_pthread_tracking_enabled()) {
+        // Pthread tracking is transiently disabled (e.g., during PMPI_Init* or
+        // PMPI_Session_init): do not register threads yet and do not latch
+        // validation so legitimate threads can retry later.
+        return false;
+    }
     long pid = getpid();
     long tid = tau_gettid();
-    int tau_tid = RtsLayer::myThread();
-    if (tau_tid == 0 && pid != tid) {
-        TAU_VERBOSE("Registering thread! %ld != %ld, so need new thread\n", pid, tid);
-        Tau_register_thread();
-        /* Task variant takes tid directly and does not call 
-        Tau_get_thread(). Avoids recursive initialization loop. */
-        Tau_create_top_level_timer_if_necessary_task(RtsLayer::myThread());
+    int tau_tid = RtsLayer::tryThreadId();
+    if (tau_tid <= 0 && pid != tid) {
+        if (Tau_is_current_pthread_ignored()) {
+            // Explicitly ignored runtime daemon thread (e.g., MPI/PMIx/UCX
+            // progress thread): latch permanently without registering.
+            return true;
+        }
+        int cur_tid = RtsLayer::myThread();
+        if (cur_tid == 0) {
+            TAU_VERBOSE("Registering thread! %ld != %ld, so need new thread\n", pid, tid);
+            Tau_register_thread();
+            /* Task variant takes tid directly and does not call
+            Tau_get_thread(). Avoids recursive initialization loop. */
+            Tau_create_top_level_timer_if_necessary_task(RtsLayer::myThread());
+        }
     }
     return true;
 }
 #else
-bool validate_thread() {return false;} // do nothing
+bool validate_thread() {return true;} // do nothing (latch once)
 #endif
 
 //////////////////////////////////////////////////////////////////////
 extern "C" int Tau_get_thread(void) {
   TauInternalFunctionGuard protects_this_function;
-  thread_local static bool do_once = validate_thread();
+  static thread_local bool validated = false;
+  if (!validated) {
+    validated = validate_thread();
+  }
   return RtsLayer::myThread();
 }
 
@@ -3267,17 +3284,29 @@ extern "C" void Tau_set_interrupt_interval(int value) {
   TauSetInterruptInterval(value);
 }
 
-bool& Tau_is_pthread_tracking_enabled() {
-    static bool enabled = true;
-    return enabled;
+static std::atomic<int> tau_pthread_tracking_disable_depth{0};
+
+bool Tau_is_pthread_tracking_enabled() {
+    return tau_pthread_tracking_disable_depth.load(std::memory_order_acquire) == 0;
+}
+
+bool Tau_is_current_pthread_ignored() {
+#ifdef PTHREADS
+    return PthreadLayer::isCurrentThreadIgnored();
+#else
+    return false;
+#endif
 }
 
 extern "C" void Tau_disable_pthread_tracking(void) {
-    Tau_is_pthread_tracking_enabled() = false;
+    tau_pthread_tracking_disable_depth.fetch_add(1, std::memory_order_acq_rel);
 }
 
 extern "C" void Tau_enable_pthread_tracking(void) {
-    Tau_is_pthread_tracking_enabled() = true;
+    int prev = tau_pthread_tracking_disable_depth.load(std::memory_order_relaxed);
+    while (prev > 0 && !tau_pthread_tracking_disable_depth.compare_exchange_weak(
+            prev, prev - 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+    }
 }
 
 extern "C" void Tau_global_stop(void) {

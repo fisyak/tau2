@@ -130,34 +130,54 @@ extern "C"
 int Tau_iowrap_checkPassThrough()
 {
 
-    /* Volitile checks. These must be evaluatd every time*/
-    if (lightsOut.load(std::memory_order_relaxed) || (Tau_global_get_insideTAU() > 0)) {
+    /* Volatile global checks first (plain atomics, zero dynamic TLS access).
+     * Checking !Tau_is_pthread_tracking_enabled() before Tau_global_get_insideTAU()
+     * prevents runtime daemon threads spawned during PMPI_Init / PMPI_Init_thread /
+     * PMPI_Session_init from touching ELF dynamic TLS (__tls_get_addr /
+     * _dl_load_lock) while the main thread may hold _dl_load_lock inside dlopen(). */
+    if (lightsOut.load(std::memory_order_relaxed) ||
+        !Tau_is_pthread_tracking_enabled() ||
+        (Tau_global_get_insideTAU() > 0)) {
         return 1;
     }
 
-    /* Latch for initialization checks. Once the thread is ready, we don't need to check again */
-    static thread_local bool iowrap_thread_ready = false;
+    /* Latch for initialization checks. Once the thread is validated or
+     * identified as an ignored runtime daemon thread, skip repeated checks.
+     *  0 = uninitialized, 1 = ready to track, -1 = ignored runtime thread */
+    static thread_local signed char iowrap_thread_state = 0;
 
-    if (!iowrap_thread_ready) {
-        //Global initialization checks
-        if (Tau_init_initializingTAU() || !Tau_init_check_initialized()) {
-            return 1;
-        }
-        
-        // MPI initialzied?
-        if (Tau_get_node() == -1) {
-            return 1;
-        }
-        
-        // Thread ready?
-        if (Tau_get_thread() == 0 && !iowrap_is_main_thread) {
-            return 1;
-        }
-        
-        // Valid thread confirmed
-        iowrap_thread_ready = true;
+    if (iowrap_thread_state == 1) {
+        return 0;
+    }
+    if (iowrap_thread_state < 0) {
+        return 1;
     }
 
+    // Global initialization checks
+    if (Tau_init_initializingTAU() || !Tau_init_check_initialized()) {
+        return 1;
+    }
+
+    // MPI initialized?
+    if (Tau_get_node() == -1) {
+        return 1;
+    }
+
+    // Do not lazily register threads explicitly ignored by PthreadLayer
+    // (e.g., OpenMPI/PMIx/UCX progress threads spawned during PMPI_Init*).
+    if (!iowrap_is_main_thread && RtsLayer::tryThreadId() <= 0 &&
+        Tau_is_current_pthread_ignored()) {
+        iowrap_thread_state = -1;
+        return 1;
+    }
+
+    // Thread ready?
+    if (Tau_get_thread() == 0 && !iowrap_is_main_thread) {
+        return 1;
+    }
+
+    // Valid thread confirmed
+    iowrap_thread_state = 1;
     return 0;
 }
 
@@ -345,6 +365,7 @@ extern "C" void Tau_iowrap_checkInit()
   // under the implicit id 0 from timers/stops looked up under the new id.
   seen = true;
   if (!iowrap_is_main_thread &&
+      !Tau_is_current_pthread_ignored() &&
       Tau_init_check_initialized() && !Tau_global_getLightsOut()) {
     /* Set seen=true before calling functions that may trigger IO.  Without
      * this guard, any IO intercepted during Tau_register_thread() (e.g.

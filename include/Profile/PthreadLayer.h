@@ -51,6 +51,9 @@ public:
   static int LockEnv(void);    // locks the tauEnvMutex
   static int UnLockEnv(void);    // unlocks the tauEnvMutex
   static void delete_wrapper_flags_key(void*); // recycles the thread ID on exit.
+  static void markThreadIgnored(pthread_t thread);
+  static void unmarkThreadIgnored(pthread_t thread);
+  static bool isCurrentThreadIgnored(void);
 
 private:
   static int tauThreadCount;     // counter

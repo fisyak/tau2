@@ -889,7 +889,8 @@ void Tau_enable_pthread_tracking(void);
 
 // allow this to be called from within TAU
 #ifdef __cplusplus
-bool& Tau_is_pthread_tracking_enabled();
+bool Tau_is_pthread_tracking_enabled();
+bool Tau_is_current_pthread_ignored();
 #endif
 
 /**************************************************************************/
