@@ -53,6 +53,7 @@ static thread_local int tau_hooks_monitor_flag = 0;
 
 vector<string> TauLoopNames; /* holds just names of loops */
 vector<string> TauFuncNameVec; /* holds just names */
+static std::mutex tauDynFIMutex;
 vector<FunctionInfo*>& TheTauDynFI(void)
 { // FunctionDB contains pointers to each FunctionInfo static object
   static vector<FunctionInfo*> FuncTauDynFI;
@@ -151,29 +152,42 @@ void TauRoutineEntry(int id )
   TAU_MAPPING_LINK(TauMethodName, id);
 #elif TAUDYNVEC
   id--; /* to account for offset. Start from 0..n-1 instead of 1..n */
-  vector<FunctionInfo *> vfi = TheTauDynFI();
-  for (vector<FunctionInfo *>::iterator it = vfi.begin(); it != vfi.end(); it++)
-  {
-    TauMethodName = TheTauDynFI()[id];
-    TAU_MAPPING_PROFILE_TIMER(TauTimer, TauMethodName, tid);
-    TAU_MAPPING_PROFILE_START(TauTimer, tid);
-    break;
+  const vector<FunctionInfo *> &vfi = TheTauDynFI();
+  if (id >= 0 && static_cast<size_t>(id) < vfi.size()) {
+    TauMethodName = vfi[id];
+    if (TauMethodName != NULL) {
+      TAU_MAPPING_PROFILE_TIMER(TauTimer, TauMethodName, tid);
+      TAU_MAPPING_PROFILE_START(TauTimer, tid);
+    }
   }
 #else /* TAUDYNVEC */
   id--; /* to account for offset. Start from 0..n-1 instead of 1..n */
-  if ((TauMethodName = TheTauDynFI()[id]) == NULL)
-  {	/* Function has not been called so far */
-    TauMethodName = new
-	 FunctionInfo(TauFuncNameVec[id].c_str(), " " , TAU_DEFAULT, "TAU_DEFAULT", true, tid);
-    TheTauDynFI()[id] = TauMethodName;
+  vector<FunctionInfo *> &vfi = TheTauDynFI();
+  FunctionInfo *fi = NULL;
+  if (id >= 0 && static_cast<size_t>(id) < vfi.size()) {
+    fi = __atomic_load_n(&vfi[id], __ATOMIC_ACQUIRE);
+    if (fi == NULL) {
+      /* Function has not been called so far */
+      TauInternalFunctionGuard protects_this_function;
+      std::lock_guard<std::mutex> lock(tauDynFIMutex);
+      fi = __atomic_load_n(&vfi[id], __ATOMIC_RELAXED);
+      if (fi == NULL && static_cast<size_t>(id) < TauFuncNameVec.size()) {
+        fi = new FunctionInfo(TauFuncNameVec[id].c_str(), " ", TAU_DEFAULT, "TAU_DEFAULT", true);
+        __atomic_store_n(&vfi[id], fi, __ATOMIC_RELEASE);
+      }
+    }
   }
+  TauMethodName = fi;
 #endif /* retrieve it from the vector */
 
 #ifndef TAUDYNVEC
-  TAU_VERBOSE("<tid %d> Entry <id %d> <<<<< name = %s\n", tid, id, TauMethodName->GetName());
-  TAU_MAPPING_PROFILE_TIMER(TauTimer, TauMethodName, tid);
-  TAU_MAPPING_PROFILE_START(TauTimer, tid);
-  TAU_VERBOSE("Entry into %s: id = %d\n", TauMethodName->GetName(), id);
+  if (TauMethodName != NULL) {
+    FunctionInfo *fi_out = static_cast<FunctionInfo *>(TauMethodName);
+    TAU_VERBOSE("<tid %d> Entry <id %d> <<<<< name = %s\n", tid, id, fi_out->GetName());
+    TAU_MAPPING_PROFILE_TIMER(TauTimer, TauMethodName, tid);
+    TAU_MAPPING_PROFILE_START(TauTimer, tid);
+    TAU_VERBOSE("Entry into %s: id = %d\n", fi_out->GetName(), id);
+  }
 #endif /* TAUDYNVEC */
   TAU_MONITOR_EXIT(tid);
 }
@@ -199,14 +213,13 @@ void TauRoutineEntryTest(int id )
   id --;
   TAU_VERBOSE("<tid %d> TAU Entry <id %d>\n", tid, id);
   // TAU_VERBOSE("At entry, Size = %d\n", TheTauDynFI().size());
-  vector<FunctionInfo *> vfi = TheTauDynFI();
-  FunctionInfo *fi = 0;
-  for (vector<FunctionInfo *>::iterator it = vfi.begin(); it != vfi.end(); it++)
-  {
-    fi = TheTauDynFI()[id];
-    TAU_MAPPING_PROFILE_TIMER(TauTimer, fi, tid);
-    TAU_MAPPING_PROFILE_START(TauTimer, tid);
-    break;
+  const vector<FunctionInfo *> &vfi = TheTauDynFI();
+  if (id >= 0 && static_cast<size_t>(id) < vfi.size()) {
+    FunctionInfo *fi = vfi[id];
+    if (fi != NULL) {
+      TAU_MAPPING_PROFILE_TIMER(TauTimer, fi, tid);
+      TAU_MAPPING_PROFILE_START(TauTimer, tid);
+    }
   }
   /*
   FunctionInfo *fi = TheTauDynFI()[0];
@@ -459,7 +472,12 @@ void traceEntry(int id)
   int tid = RtsLayer::myThread();
   if ( !RtsLayer::TheEnableInstrumentation()) return;
   if (!getTauDyninstEnabled(tid)) return;
-  void *fi = TheTauBinDynFI()[id];
+  const vector<void *> &vfi = TheTauBinDynFI();
+  if (id < 0 || static_cast<size_t>(id) >= vfi.size()) {
+    TAU_VERBOSE("ERROR?: ENTRY: id=%d out of bounds (size=%zu)!\n", id, vfi.size());
+    return;
+  }
+  void *fi = vfi[id];
 
   // Additional sanity checks
   if (fi == NULL) {
@@ -510,7 +528,16 @@ void traceExit(int id)
   int tid = RtsLayer::myThread();
 
   if (!getTauDyninstEnabled(tid)) return;
-  void *fi = TheTauBinDynFI()[id];
+  const vector<void *> &vfi = TheTauBinDynFI();
+  if (id < 0 || static_cast<size_t>(id) >= vfi.size()) {
+    TAU_VERBOSE("ERROR: traceExit: id=%d out of bounds (size=%zu)!\n", id, vfi.size());
+    return;
+  }
+  void *fi = vfi[id];
+  if (fi == NULL) {
+    printf("ERROR: traceExit: fi = null!\n");
+    return;
+  }
 #if 0
   if (fi)
     TAU_VERBOSE("traceExit: Name = %s, %lx\n", ((FunctionInfo *)fi)->GetName(), fi);
