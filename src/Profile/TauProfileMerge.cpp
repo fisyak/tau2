@@ -208,14 +208,14 @@ int Tau_mergeProfiles_MPI()
 
 #endif /* TAU_MPI */
 
-	int buflen = Tau_snapshot_getBufferLength()+1;
+  int buflen = Tau_snapshot_getBufferLength();
   int maxBuflen = buflen;
 
 #ifdef TAU_MPI
 
   PMPI_Reduce(&buflen, &maxBuflen, 1, MPI_INT, MPI_MAX, 0, MPI_COMM_WORLD);
 
-	char * buf = (char *) malloc(buflen);
+	char * buf = (char *) malloc((size_t)buflen + 1);
 	Tau_snapshot_getBuffer(buf);
 
 #endif  /* TAU_MPI */
@@ -324,7 +324,7 @@ int Tau_mergeProfiles_MPI()
 
 
   if (rank == 0) {
-    char *recv_buf = (char *) malloc (maxBuflen);
+    char *recv_buf = (char *) malloc ((size_t)maxBuflen + 1);
 
     TAU_VERBOSE("Before Merging Profiles: Tau_check_dirname()\n");
     profiledir=Tau_check_dirname(profiledir);
@@ -368,7 +368,9 @@ int Tau_mergeProfiles_MPI()
 #endif  /* TAU_MPI */
 
       if (!TauEnv_get_summary_only()) { /* write each rank? */
-        fwrite (recv_buf, buflen, 1, f);
+        if (buflen > 0) {
+          fwrite (recv_buf, 1, (size_t)buflen, f);
+        }
       } else {
         // If Summary is desired, write only rank 1's data along with rank 0.
         // *CWL* NOTE: This is done so as to trick paraprof into displaying
@@ -376,8 +378,8 @@ int Tau_mergeProfiles_MPI()
         //             pre-compute. This hack should be safe to remove after
         //             paraprof has been fixed to handle pure summary-only
         //             data.
-        if (i == 1) {
-          fwrite (recv_buf, buflen, 1, f);
+        if (i == 1 && buflen > 0) {
+          fwrite (recv_buf, 1, (size_t)buflen, f);
         }
       }
     }
@@ -403,10 +405,12 @@ int Tau_mergeProfiles_MPI()
     	Tau_snapshot_writeMetaDataBlock();
 		}
 
-		buflen = Tau_snapshot_getBufferLength()+1;
-		char * local_buf = (char *) malloc(buflen);
+		buflen = Tau_snapshot_getBufferLength();
+		char * local_buf = (char *) malloc((size_t)buflen + 1);
     Tau_snapshot_getBuffer(local_buf);
-    fwrite (local_buf, buflen, 1, f);
+    if (buflen > 0) {
+      fwrite (local_buf, 1, (size_t)buflen, f);
+    }
     free(local_buf);
 
 #ifdef TAU_UNIFY
@@ -568,7 +572,7 @@ int Tau_mergeProfiles_SHMEM()
 
 #endif /* TAU_SHMEM */
 
-	int buflen = Tau_snapshot_getBufferLength()+1;
+  int buflen = Tau_snapshot_getBufferLength();
   int maxBuflen = buflen;
 
 #ifdef TAU_SHMEM
@@ -598,10 +602,10 @@ int Tau_mergeProfiles_SHMEM()
 
 #if defined(SHMEM_1_1) || defined(SHMEM_1_2)
   __real_shfree(shbuflen);
-  char *shbuf = (char*)__real_shmalloc(maxBuflen);
+  char *shbuf = (char*)__real_shmalloc((size_t)maxBuflen + 1);
 #else
   __real_shmem_free(shbuflen);
-  char *shbuf = (char*)__real_shmem_malloc(maxBuflen);
+  char *shbuf = (char*)__real_shmem_malloc((size_t)maxBuflen + 1);
 #endif /* SHMEM_1_1 || SHMEM_1_2 */
 
 	Tau_snapshot_getBuffer(shbuf);
@@ -713,7 +717,7 @@ int Tau_mergeProfiles_SHMEM()
 
 
   if (rank == 0) {
-    char *recv_buf = (char *) malloc (maxBuflen);
+    char *recv_buf = (char *) malloc ((size_t)maxBuflen + 1);
 
     TAU_VERBOSE("Before Merging Profiles: Tau_check_dirname()\n");
     profiledir=Tau_check_dirname(profiledir);
@@ -757,7 +761,9 @@ int Tau_mergeProfiles_SHMEM()
 #endif  /* TAU_SHMEM */
 
       if (!TauEnv_get_summary_only()) { /* write each rank? */
-        fwrite (recv_buf, buflen, 1, f);
+        if (buflen > 0) {
+          fwrite (recv_buf, 1, (size_t)buflen, f);
+        }
       } else {
         // If Summary is desired, write only rank 1's data along with rank 0.
         // *CWL* NOTE: This is done so as to trick paraprof into displaying
@@ -765,8 +771,8 @@ int Tau_mergeProfiles_SHMEM()
         //             pre-compute. This hack should be safe to remove after
         //             paraprof has been fixed to handle pure summary-only
         //             data.
-        if (i == 1) {
-          fwrite (recv_buf, buflen, 1, f);
+        if (i == 1 && buflen > 0) {
+          fwrite (recv_buf, 1, (size_t)buflen, f);
         }
       }
     }
@@ -791,10 +797,12 @@ int Tau_mergeProfiles_SHMEM()
     	Tau_snapshot_writeMetaDataBlock();
 		}
 
-		buflen = Tau_snapshot_getBufferLength()+1;
-		char * local_buf = (char *) malloc(buflen);
+		buflen = Tau_snapshot_getBufferLength();
+		char * local_buf = (char *) malloc((size_t)buflen + 1);
     Tau_snapshot_getBuffer(local_buf);
-    fwrite (local_buf, buflen, 1, f);
+    if (buflen > 0) {
+      fwrite (local_buf, 1, (size_t)buflen, f);
+    }
     free(local_buf);
 
 #ifdef TAU_UNIFY
