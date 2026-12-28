@@ -4,6 +4,7 @@
 #include <Profile/TauSampling.h>
 
 #include <stdio.h>
+#include <unistd.h>
 
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -87,7 +88,12 @@ static thread_local TMMUnit *tlsTmmUnit = NULL;
 static thread_local int tlsTmmTid = -1;
 
 inline void checkTMMVector(int tid){
-	while(TMMList.size()<=tid){
+	if (tid < 0) {
+		TAU_ASSERT(tid >= 0, "Negative thread id passed to checkTMMVector");
+		return;
+	}
+	const size_t utid = static_cast<size_t>(tid);
+	while(TMMList.size()<=utid){
     //std::lock_guard<std::mutex> guard(TMMVectorMutex);
     TMMUnit* thread_TTM = new TMMUnit();
     thread_TTM->memInfo = (TauMemMgrInfo*) malloc(TauEnv_get_env_memmgr_max_memblocks()*sizeof(TauMemMgrInfo));
@@ -96,7 +102,11 @@ inline void checkTMMVector(int tid){
 }
 
 static inline TMMUnit* getMemUnit(int tid, bool allow_alloc) {
-  if (tid >= 0 && tlsTmmUnit != NULL && tlsTmmTid == tid) {
+  if (tid < 0) {
+    TAU_ASSERT(tid >= 0, "Negative thread id passed to TauMmapMemMgr");
+    return NULL;
+  }
+  if (tlsTmmUnit != NULL && tlsTmmTid == tid) {
     return tlsTmmUnit;
   }
   const bool is_self = RtsLayer::isCurrentThread(tid);
@@ -104,7 +114,7 @@ static inline TMMUnit* getMemUnit(int tid, bool allow_alloc) {
     TMMUnit *unit = NULL;
     {
       std::unique_lock<std::mutex> guard(TMMVectorMutex, std::try_to_lock);
-      if (!guard.owns_lock() || tid < 0 || (size_t)tid >= TMMList.size()) {
+      if (!guard.owns_lock() || (size_t)tid >= TMMList.size()) {
         return NULL;
       }
       unit = TMMList[tid];
@@ -128,13 +138,14 @@ static inline TMMUnit* getMemUnit(int tid, bool allow_alloc) {
   return unit;
 }
 
-inline void freeTMMVector(){
-  int tid;
-  for( tid=0; tid<TMMList.size(); tid++ )
-	while(TMMList.size()<=tid){
-		free(TMMList[tid]->memInfo);
-	}
-}
+/* TMMList entries, their memInfo metadata arrays, and mmap() arenas are
+ * intentionally retained until process exit (consistent with ProfilerData,
+ * Tau_thread_status_flags, and otf2_thread_data). Tau_MemMgr_finalizeIfNecessary()
+ * is invoked on every worker thread exit (TauProfiler_StoreData), inside
+ * MPI_Finalize(), and from crash backtrace handlers while other threads,
+ * tlsTmmUnit caches, TauSignalSafeAllocator containers, or late SIGPROF
+ * handlers may still reference these blocks; freeing them early would cause
+ * immediate use-after-free crashes. */
 
 inline TauMemMgrSummary& getMemSummary(int tid){
     return getMemUnit(tid, true)->memSummary;
@@ -154,29 +165,28 @@ inline __custom_map_t& getFreeChunks(int tid){
 }
 #endif
 
-bool finalized = false;
+static std::atomic<bool> finalized{false};
 
 bool Tau_MemMgr_initIfNecessary(void)
 {
-  static bool initialized = false;
-  // The double-check is to allow the race-condition on initialized
-  //   without compromising performance and correctness.
-  // This works for thread-safety. However, if signal-safety is
-  //   desired, the memory manager *must* be initialized before
-  //   any interrupt-based code attempts to use mmap or malloc
-  //   for the first time! Right now, the correct place for this
-  //   is sampling init.
-  if (!initialized) {
-    std::lock_guard<std::mutex> lck (getMapMutex());
-    // check again, someone else might already have initialized by now.
-    if (!initialized) {
-      int maxThreads=getMemSumSize();
-      for (int i = 0; i < maxThreads; i++) { //TODO: DYNATHREAD. This may be unnecessary since these are allocated on demand now.
-        getMemSummary(i).numBlocks = 0;
-        getMemSummary(i).totalAllocatedMemory = 0;
-      }
-      initialized = true;
+  static std::atomic<bool> initialized{false};
+  if (initialized.load(std::memory_order_acquire)) {
+    return true;
+  }
+  // Never acquire a mutex from an async signal handler if init was not
+  // completed beforehand (sampling init pre-initializes the memory manager).
+  if (Tau_sampling_in_handler() != 0) {
+    return false;
+  }
+  TauInternalFunctionGuard protects_this_function;
+  std::lock_guard<std::mutex> lck (getMapMutex());
+  if (!initialized.load(std::memory_order_relaxed)) {
+    int maxThreads = getMemSumSize();
+    for (int i = 0; i < maxThreads; i++) {
+      getMemSummary(i).numBlocks = 0;
+      getMemSummary(i).totalAllocatedMemory = 0;
     }
+    initialized.store(true, std::memory_order_release);
   }
   return true;
 }
@@ -192,16 +202,10 @@ extern "C" void Tau_MemMgr_initThread(int tid)
 }
 
 extern "C" void Tau_MemMgr_finalizeIfNecessary(void) {
-  if (!finalized) {
-    Tau_global_incr_insideTAU();
-    std::lock_guard<std::mutex> lck (getMapMutex());
-    // check again, someone else might already have initialized by now.
-    if (!finalized) {
-      freeTMMVector();
-      finalized = true;
-    }
-    Tau_global_decr_insideTAU();
-  }
+  // Lock-free and async-signal-safe (also called from TauBackTrace crash
+  // handlers and per-thread TauProfiler_StoreData); TMMList/memInfo remain
+  // intentionally allocated until process exit.
+  finalized.store(true, std::memory_order_release);
 }
 
 static void *Tau_MemMgr_mmap_unit(TMMUnit *unit, size_t size)
@@ -209,9 +213,9 @@ static void *Tau_MemMgr_mmap_unit(TMMUnit *unit, size_t size)
   int prot, flags, fd;
   void *addr;
 
-  // Always ensure the system is ready for the mmap call
-  static bool initialized = Tau_MemMgr_initIfNecessary();
-  TAU_UNUSED(initialized);
+  // Always ensure the system is ready for the mmap call (avoid function-local
+  // static init / __cxa_guard_acquire because this path is signal-reachable).
+  Tau_MemMgr_initIfNecessary();
 
   prot = PROT_READ | PROT_WRITE;
   fd = -1;
@@ -230,6 +234,9 @@ static void *Tau_MemMgr_mmap_unit(TMMUnit *unit, size_t size)
 #endif
 
   addr = mmap(NULL, size, prot, flags, fd, 0);
+  if (fd >= 0) {
+    close(fd);
+  }
   if (addr == MAP_FAILED) {
     if (!Tau_sampling_in_handler()) {
       fprintf(stderr, "Tau_MemMgr_mmap: mmap failed\n");
@@ -331,9 +338,9 @@ void * Tau_MemMgr_malloc(int tid, size_t size)
 #endif
 
   //printf("%d Allocating %d\n", tid, size); fflush(stdout);
-  // Always ensure the system is ready for a malloc
-  static bool initialized = Tau_MemMgr_initIfNecessary();
-  TAU_UNUSED(initialized);
+  // Always ensure the system is ready for a malloc (avoid function-local
+  // static init / __cxa_guard_acquire because this path is signal-reachable).
+  Tau_MemMgr_initIfNecessary();
 
 #ifdef USE_RECYCLER
   // can we recycle an old block?
@@ -423,7 +430,7 @@ void Tau_MemMgr_free(int tid, void *addr, size_t size)
     // If we are shutting down, don't bother recycling - we are going
     // to have to free all this memory anyway, so keeping track of the
     // freed memory just allocates more memory...
-    if (finalized || size == 0) return;
+    if (finalized.load(std::memory_order_acquire) || size == 0) return;
 #ifdef USE_RECYCLER
     std::lock_guard<std::mutex> lck (getMapMutex());
     // get the vector for this size
