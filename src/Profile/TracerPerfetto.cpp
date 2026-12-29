@@ -162,6 +162,14 @@ struct CachedFuncInfo {
 static constexpr size_t kDirectFuncCacheLimit = 65536;
 static constexpr size_t kDirectCounterCacheLimit = 16384;
 
+struct PerfettoThreadCounterEntry {
+    const PerfettoCounterInfo* info;
+    perfetto::CounterTrack track;
+    PerfettoThreadCounterEntry(const PerfettoCounterInfo* ci,
+                               const perfetto::CounterTrack& trk)
+        : info(ci), track(trk) {}
+};
+
 struct PerfettoThreadData {
     // Hot per-event fields grouped together in the leading cache line.
     // local_gen matches g_perfetto.session_gen once this thread has reset its
@@ -185,8 +193,11 @@ struct PerfettoThreadData {
     // matches td->os_tid and !td->is_fake).
     std::vector<const CachedFuncInfo*> func_cache_direct;
     std::unordered_map<long, const CachedFuncInfo*> func_cache_overflow;
-    std::vector<const PerfettoCounterInfo*> counter_cache_direct;
-    std::unordered_map<uint64_t, const PerfettoCounterInfo*> counter_cache_overflow;
+    std::vector<const PerfettoThreadCounterEntry*> counter_cache_direct;
+    std::unordered_map<uint64_t, const PerfettoThreadCounterEntry*> counter_cache_overflow;
+    // Owns thread-scoped CounterTrack cache entries; empty until first counter
+    // miss so threads without counters incur zero heap allocation.
+    std::vector<std::unique_ptr<PerfettoThreadCounterEntry>> counter_entry_pool;
 
     // Cold-path synchronization for pre-init temp_buffers (never touched on
     // steady-state hot paths once local_gen == g_perfetto.session_gen).
@@ -431,18 +442,32 @@ static const PerfettoCounterInfo* get_cached_counter_info(uint64_t event_id) {
     return &result.first->second;
 }
 
-static TAU_PERFETTO_NOINLINE const PerfettoCounterInfo*
-get_thread_counter_info_slow(PerfettoThreadData* td, uint64_t event_id) {
+static TAU_PERFETTO_NOINLINE const PerfettoThreadCounterEntry*
+get_thread_counter_entry_slow(PerfettoThreadData* td, uint64_t event_id) {
     if (event_id >= kDirectCounterCacheLimit) {
         auto it = td->counter_cache_overflow.find(event_id);
         if (it != td->counter_cache_overflow.end()) {
             return it->second;
         }
         const PerfettoCounterInfo* ci = get_cached_counter_info(event_id);
-        td->counter_cache_overflow.emplace(event_id, ci);
-        return ci;
+        auto parent_track = perfetto::ThreadTrack::ForThread((uint64_t)td->os_tid);
+        perfetto::CounterTrack counter_track(
+            perfetto::StaticString{ci->name_cstr}, parent_track);
+        std::unique_ptr<PerfettoThreadCounterEntry> holder(
+            new PerfettoThreadCounterEntry(ci, counter_track));
+        const PerfettoThreadCounterEntry* entry = holder.get();
+        td->counter_entry_pool.push_back(std::move(holder));
+        td->counter_cache_overflow.emplace(event_id, entry);
+        return entry;
     }
     const PerfettoCounterInfo* ci = get_cached_counter_info(event_id);
+    auto parent_track = perfetto::ThreadTrack::ForThread((uint64_t)td->os_tid);
+    perfetto::CounterTrack counter_track(
+        perfetto::StaticString{ci->name_cstr}, parent_track);
+    std::unique_ptr<PerfettoThreadCounterEntry> holder(
+        new PerfettoThreadCounterEntry(ci, counter_track));
+    const PerfettoThreadCounterEntry* entry = holder.get();
+    td->counter_entry_pool.push_back(std::move(holder));
     if (event_id >= td->counter_cache_direct.size()) {
         size_t new_size = std::max<size_t>(event_id + 1, 64);
         if (new_size < td->counter_cache_direct.size() * 2) {
@@ -453,19 +478,19 @@ get_thread_counter_info_slow(PerfettoThreadData* td, uint64_t event_id) {
         }
         td->counter_cache_direct.resize(new_size, nullptr);
     }
-    td->counter_cache_direct[event_id] = ci;
-    return ci;
+    td->counter_cache_direct[event_id] = entry;
+    return entry;
 }
 
-static inline const PerfettoCounterInfo*
-get_thread_counter_info(PerfettoThreadData* td, uint64_t event_id) {
+static inline const PerfettoThreadCounterEntry*
+get_thread_counter_entry(PerfettoThreadData* td, uint64_t event_id) {
     if (TAU_PERFETTO_LIKELY(event_id < td->counter_cache_direct.size())) {
-        const PerfettoCounterInfo* ci = td->counter_cache_direct[event_id];
-        if (TAU_PERFETTO_LIKELY(ci != nullptr)) {
-            return ci;
+        const PerfettoThreadCounterEntry* entry = td->counter_cache_direct[event_id];
+        if (TAU_PERFETTO_LIKELY(entry != nullptr)) {
+            return entry;
         }
     }
-    return get_thread_counter_info_slow(td, event_id);
+    return get_thread_counter_entry_slow(td, event_id);
 }
 
 // Mix (src, dst, tag, seq) into a non-zero 64-bit Perfetto global flow ID.
@@ -706,13 +731,14 @@ static std::string get_thread_name(int rank, int tid) {
     return std::string(buf);
 }
 
-static void emit_thread_descriptor(PerfettoThreadData* td, int tid) {
+static void emit_thread_descriptor(PerfettoThreadData* td, int tid, int rank) {
     auto track = perfetto::ThreadTrack::ForThread((uint64_t)td->os_tid);
     auto desc = track.Serialize();
-    std::string tname = get_thread_name((int)get_rank(), tid);
+    int effective_rank = (rank >= 0) ? rank : (int)get_rank();
+    std::string tname = get_thread_name(effective_rank, tid);
     desc.mutable_thread()->set_thread_name(tname.c_str());
     perfetto::TrackEvent::SetTrackDescriptor(track, desc);
-    if (is_rank0()) {
+    if (effective_rank == 0) {
         TAU_VERBOSE("TAU: Perfetto: thread descriptor set: name='%s', tau_tid=%d, os_tid=%" PRId64 "\n",
                     tname.c_str(), tid, td->os_tid);
     }
@@ -992,7 +1018,6 @@ static void perfetto_finalize_locked() {
  * ------------------------------------------------------------------------- */
 static TAU_PERFETTO_NOINLINE void ensure_thread_metadata(int rank, int tid, PerfettoThreadData* td) {
     TauInternalFunctionGuard guard;
-    (void)rank;
     if (!td) td = get_thread_data(tid);
     if (!td || td->track_defined) return;
 
@@ -1013,7 +1038,7 @@ static TAU_PERFETTO_NOINLINE void ensure_thread_metadata(int rank, int tid, Perf
         }
     }
 
-    emit_thread_descriptor(td, tid);
+    emit_thread_descriptor(td, tid, rank);
     td->track_defined = true;
 }
 
@@ -1190,16 +1215,24 @@ void TauTracePerfettoUnInitialize(int tid){(void)tid;}
 
 /* Handle a rank change after Perfetto was already initialized.
  * This is called from TauTraceReinitialize (via setMyNode) when the
- * TAU node id changes, e.g. mpirun_rsh initially reports all ranks as 0
- * and later corrects them.  We close the current session/file (which
- * is tagged with the wrong rank) and reset state so that the
- * immediately-following TauTraceInit → perfetto_do_init() re-opens
- * with the correct rank.  Temp-buffers are preserved so the early
- * events can be replayed into the new session.
+ * TAU node id changes, e.g. mpirun_rsh initially reports all ranks as 0,
+ * a compiler plugin or user macro calls Tau_set_node(0) before MPI_Init,
+ * or MPI+Java assigns a provisional node id before MPI_Init.
+ *
+ * When the active session is writing to a PID-scoped provisional file
+ * (guaranteed for all pre-confirmation TAU_MPI starts), keep the live
+ * session intact and update the process/thread descriptors in-place so
+ * already-emitted pre-MPI slices (such as .TAU application and main) are
+ * never discarded; perfetto_finalize_locked() promotes the file to
+ * tau.rank_<rank>.perfetto at shutdown.
+ *
+ * Only when the file is not PID-scoped do we fall back to closing the old
+ * session so the immediately-following TauTraceInit re-opens under the new
+ * rank.
  */
 void TauTracePerfettoReinitialize(int oldid, int newid, int tid) {
     (void)tid;
-    if (!g_perfetto.initialized.load()) {
+    if (!g_perfetto.initialized.load(std::memory_order_acquire)) {
         // Log that reinitialize was called but skipped (init was deferred)
         fprintf(stderr,
             "TAU_PERFETTO_DIAG[pid=%d]: reinitialize skipped (not initialized): old=%d new=%d\n",
@@ -1211,7 +1244,7 @@ void TauTracePerfettoReinitialize(int oldid, int newid, int tid) {
     TauInternalFunctionGuard guard;
 
     // Serialize against any concurrent TauTracePerfettoInitTS() by claiming
-    // the initializing flag before stopping the session.
+    // the initializing flag before inspecting or modifying session state.
     int spins = 0;
     bool expected = false;
     while (!g_perfetto.initializing.compare_exchange_weak(
@@ -1221,13 +1254,49 @@ void TauTracePerfettoReinitialize(int oldid, int newid, int tid) {
         if ((spins & 0xFFF) == 0) usleep(100);
     }
 
-    if (!g_perfetto.initialized.load(std::memory_order_acquire)) {
+    if (!g_perfetto.initialized.load(std::memory_order_acquire) ||
+        g_perfetto.finished.load(std::memory_order_acquire)) {
         g_perfetto.initializing.store(false, std::memory_order_release);
         return;
     }
 
-    // Suppress new event emission immediately so concurrent threads buffer
-    // into temp_buffers while the old session is torn down.
+    // Fast/lossless path: if this process owns a PID-scoped provisional file,
+    // keep the live tracing session running so open pre-MPI slices remain
+    // balanced, and refresh descriptors with the new rank.
+    bool updated_in_place = false;
+    std::vector<std::pair<int, PerfettoThreadData*>> defined_threads;
+    {
+        std::lock_guard<std::mutex> lk(g_perfetto.global_state_mutex);
+        if (g_perfetto.per_rank_path_is_pid_scoped && g_perfetto.session) {
+            int prev_init_rank = g_perfetto.init_rank;
+            g_perfetto.init_rank = newid;
+            defined_threads.reserve(g_perfetto.thread_data.size());
+            for (int t = 0; t < (int)g_perfetto.thread_data.size(); ++t) {
+                PerfettoThreadData* tdp = g_perfetto.thread_data[t];
+                if (tdp && tdp->track_defined && tdp->os_tid != 0) {
+                    defined_threads.emplace_back(t, tdp);
+                }
+            }
+            fprintf(stderr,
+                "TAU_PERFETTO_DIAG[pid=%d]: reinitialize in-place: rank %d -> %d (init_rank was %d, file=%s)\n",
+                (int)getpid(), oldid, newid, prev_init_rank, g_perfetto.per_rank_path.c_str());
+            fflush(stderr);
+            TAU_VERBOSE("TAU: Perfetto: Reinitializing in-place: rank %d -> %d\n", oldid, newid);
+            updated_in_place = true;
+        }
+    }
+
+    if (updated_in_place) {
+        emit_process_descriptor(newid);
+        for (const auto& entry : defined_threads) {
+            emit_thread_descriptor(entry.second, entry.first, newid);
+        }
+        g_perfetto.initializing.store(false, std::memory_order_release);
+        return;
+    }
+
+    // Fallback path (non-PID-scoped file): suppress new event emission while
+    // tearing down the old session so concurrent threads buffer into temp_buffers.
     g_perfetto.initialized.store(false, std::memory_order_release);
 
     {
@@ -1351,20 +1420,33 @@ static inline void emit_function(PerfettoThreadData* td, bool on_default_track,
 static void emit_user_event(PerfettoThreadData* td, bool on_default_track,
                             uint64_t event_id, x_int64 raw_value,
                             uint64_t ts_ns) {
-    const PerfettoCounterInfo* ci = on_default_track
-        ? get_thread_counter_info(td, event_id)
-        : get_cached_counter_info(event_id);
-    if (ci->skip) return;
+    if (TAU_PERFETTO_LIKELY(on_default_track)) {
+        const PerfettoThreadCounterEntry* entry = get_thread_counter_entry(td, event_id);
+        const PerfettoCounterInfo* ci = entry->info;
+        if (ci->skip) return;
 
-    // Emit monotonic counters as global tracks, others as instant events
+        // Emit monotonic counters on per-thread CounterTracks (parented to
+        // this thread's ThreadTrack) so per-thread hardware counters stay
+        // isolated and per-track timestamps remain strictly monotonic across
+        // concurrent Perfetto TraceWriter sequences.
+        if (ci->monotonic) {
+            TRACE_COUNTER("tau_counter", entry->track, ts_ns, (int64_t)raw_value);
+        } else {
+            TRACE_EVENT_INSTANT("tau", perfetto::StaticString{ci->name_cstr}, ts_ns,
+                                "value", (int64_t)raw_value);
+        }
+        return;
+    }
+
+    const PerfettoCounterInfo* ci = get_cached_counter_info(event_id);
+    if (ci->skip) return;
+    auto thread_track = perfetto::ThreadTrack::ForThread((uint64_t)td->os_tid);
     if (ci->monotonic) {
-        TRACE_COUNTER("tau_counter", perfetto::StaticString{ci->name_cstr}, ts_ns, (int64_t)raw_value);
-    } else if (TAU_PERFETTO_LIKELY(on_default_track)) {
-        TRACE_EVENT_INSTANT("tau", perfetto::StaticString{ci->name_cstr}, ts_ns,
-                            "value", (int64_t)raw_value);
+        auto counter_track = perfetto::CounterTrack(
+            perfetto::StaticString{ci->name_cstr}, thread_track);
+        TRACE_COUNTER("tau_counter", counter_track, ts_ns, (int64_t)raw_value);
     } else {
-        auto track = perfetto::ThreadTrack::ForThread((uint64_t)td->os_tid);
-        TRACE_EVENT_INSTANT("tau", perfetto::StaticString{ci->name_cstr}, track, ts_ns,
+        TRACE_EVENT_INSTANT("tau", perfetto::StaticString{ci->name_cstr}, thread_track, ts_ns,
                             "value", (int64_t)raw_value);
     }
 }
@@ -2952,8 +3034,10 @@ static void TauPerfettoMergeAllRanks(const char* dir, int num_ranks) {
                     entry.first_seen_order = thread_order_seq++;
                     entry.packet_bytes.assign(payload, payload + plen);
                     thread_descs.emplace(scan.td_uuid, std::move(entry));
-                } else if (prio > it->second.name_priority) {
-                    // Upgrade SDK-default /proc/self/comm descriptor to TAU label.
+                } else if (prio >= it->second.name_priority) {
+                    // Upgrade SDK-default /proc/self/comm descriptor to TAU label,
+                    // or adopt the latest equal-priority update (e.g. after
+                    // in-place rank reinitialize).
                     it->second.orig_pid = scan.td_orig_pid;
                     it->second.has_orig_pid = scan.td_has_orig_pid;
                     it->second.orig_tid = scan.td_orig_tid;
