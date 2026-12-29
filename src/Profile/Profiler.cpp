@@ -841,15 +841,23 @@ void Profiler::Stop(int tid, bool useLastTimeStamp)
 #ifdef TAU_TRACK_IDLE_THREADS /* Check if we need to shut off .TAU applications on other tids */
 	//Disable if already stopping all threads
         if ((tid == 0) && (!Tau_check_Stopping_All_Threads())) {
-          int i;
-          for (i = 1; i < TheProfilerThreadList().size(); i++) {
+          // Quiesce live worker threads and snapshot the thread list size under
+          // ProfilerVectorMutex before stopping other threads' top-level timers.
+          Tau_begin_worker_quiesce();
+          size_t num_threads = 0;
+          {
+            std::lock_guard<std::mutex> guard(ProfilerVectorMutex);
+            num_threads = TheProfilerThreadList().size();
+          }
+          for (size_t i = 1; i < num_threads; i++) {
             /* for all other threads */
-            Profiler *cp = TauInternal_CurrentProfiler(i);
+            Profiler *cp = TauInternal_CurrentProfiler((int)i);
             if (cp && strncmp(cp->ThisFunction->GetName(), ".TAU", 4) == 0) {
               bool uselasttimestamp = true;
-              cp->Stop(i, uselasttimestamp); /* force it to write the data*/
+              cp->Stop((int)i, uselasttimestamp); /* force it to write the data*/
             }
           }
+          Tau_end_worker_quiesce();
         }
 #endif /* TAU_TRACK_IDLE_THREADS */
       }

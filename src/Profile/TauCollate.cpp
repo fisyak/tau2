@@ -1109,24 +1109,14 @@ void Tau_collate_compute_statistics_MPI(Tau_unify_object_t *functionUnifier,
 	RtsLayer::LockDB();
 
 	for (int tid = 0; tid<numThreads; tid++) { // for each thread
+	  // Use the intermediate dump values computed by
+	  // TauProfiler_updateIntermediateStatistics(tid) for all threads so
+	  // open worker timers report consistent inclusive/exclusive totals.
+	  double *dumpIncl = fi->getDumpInclusiveValues(tid);
+	  double *dumpExcl = fi->getDumpExclusiveValues(tid);
 	  for (int m=0; m<Tau_Global_numCounters; m++) {
-			//this make no sense but you need to use a different data-structure in
-			//FunctionInfo if you are quering thread 0.
-			if (tid == 0)
-			{	
-				incl[m][i] = getStepValue((collate_step)s, incl[m][i],
-								fi->getDumpInclusiveValues(tid)[m]);
-				excl[m][i] = getStepValue((collate_step)s, excl[m][i],
-								fi->getDumpExclusiveValues(tid)[m]);
-			}	
-			else // thread != 0
-			{
-				incl[m][i] = getStepValue((collate_step)s, incl[m][i],
-								fi->GetInclTimeForCounter(tid,m));
-				excl[m][i] = getStepValue((collate_step)s, excl[m][i],
-								fi->GetExclTimeForCounter(tid,m));
-			}	
-		
+	    incl[m][i] = getStepValue((collate_step)s, incl[m][i], dumpIncl[m]);
+	    excl[m][i] = getStepValue((collate_step)s, excl[m][i], dumpExcl[m]);
 	  }
 			numCalls[i] = getStepValue((collate_step)s, numCalls[i],
 							 (double)fi->GetCalls(tid));
@@ -1261,29 +1251,13 @@ void Tau_collate_compute_statistics_MPI_with_minmaxloc(Tau_unify_object_t *funct
 	RtsLayer::LockDB();
 
 	for (int tid = 0; tid<numThreads; tid++) { // for each thread
+	  double *dumpIncl = fi->getDumpInclusiveValues(tid);
+	  double *dumpExcl = fi->getDumpExclusiveValues(tid);
 	  for (int m=0; m<Tau_Global_numCounters; m++) {
-			//this make no sense but you need to use a different data-structure in
-			//FunctionInfo if you are quering thread 0.
-			if (tid == 0)
-			{	
-				incl[m][i] = getStepValue((collate_step)s, incl[m][i],
-								fi->getDumpInclusiveValues(tid)[m]);
-				excl[m][i] = getStepValue((collate_step)s, excl[m][i],
-								fi->getDumpExclusiveValues(tid)[m]);
-                                excl_[m][i].value = excl[m][i];
-                                incl_[m][i].value = incl[m][i];
-			}	
-			else // thread != 0
-			{
-				incl[m][i] = getStepValue((collate_step)s, incl[m][i],
-								fi->GetInclTimeForCounter(tid,m));
-				excl[m][i] = getStepValue((collate_step)s, excl[m][i],fi->GetExclTimeForCounter(tid,m));
-
-                                excl_[m][i].value = excl[m][i];
-                                incl_[m][i].value = incl[m][i];
-                                 
-			}	
-		
+	    incl[m][i] = getStepValue((collate_step)s, incl[m][i], dumpIncl[m]);
+	    excl[m][i] = getStepValue((collate_step)s, excl[m][i], dumpExcl[m]);
+	    excl_[m][i].value = excl[m][i];
+	    incl_[m][i].value = incl[m][i];
 	  }
 			numCalls[i] = getStepValue((collate_step)s, numCalls[i],
 							 (double)fi->GetCalls(tid));
@@ -1472,24 +1446,14 @@ void Tau_collate_compute_statistics_SHMEM(Tau_unify_object_t *functionUnifier,
 	RtsLayer::LockDB();
 
 	for (int tid = 0; tid<numThreads; tid++) { // for each thread
+	  // Use the intermediate dump values computed by
+	  // TauProfiler_updateIntermediateStatistics(tid) for all threads so
+	  // open worker timers report consistent inclusive/exclusive totals.
+	  double *dumpIncl = fi->getDumpInclusiveValues(tid);
+	  double *dumpExcl = fi->getDumpExclusiveValues(tid);
 	  for (int m=0; m<Tau_Global_numCounters; m++) {
-			//this make no sense but you need to use a different data-structure in
-			//FunctionInfo if you are quering thread 0.
-			if (tid == 0)
-			{	
-				incl[m][i] = getStepValue((collate_step)s, incl[m][i],
-								fi->getDumpInclusiveValues(tid)[m]);
-				excl[m][i] = getStepValue((collate_step)s, excl[m][i],
-								fi->getDumpExclusiveValues(tid)[m]);
-			}	
-			else // thread != 0
-			{
-				incl[m][i] = getStepValue((collate_step)s, incl[m][i],
-								fi->GetInclTimeForCounter(tid,m));
-				excl[m][i] = getStepValue((collate_step)s, excl[m][i],
-								fi->GetExclTimeForCounter(tid,m));
-			}	
-		
+	    incl[m][i] = getStepValue((collate_step)s, incl[m][i], dumpIncl[m]);
+	    excl[m][i] = getStepValue((collate_step)s, excl[m][i], dumpExcl[m]);
 	  }
 			numCalls[i] = getStepValue((collate_step)s, numCalls[i],
 							 (double)fi->GetCalls(tid));
@@ -1744,10 +1708,19 @@ extern "C" void Tau_mon_disconnect() {
   /* Nothing needs to happen for MPI-based monitoring */
 }
 
+namespace {
+struct TauCollateQuiesceGuard {
+  TauCollateQuiesceGuard() { Tau_begin_worker_quiesce(); }
+  ~TauCollateQuiesceGuard() { Tau_end_worker_quiesce(); }
+};
+} // namespace
+
 /*********************************************************************
  * Write a profile with data from all nodes/threads
  ********************************************************************/
 extern "C" int Tau_collate_writeProfile_MPI() {
+  TauInternalFunctionGuard protects_this_function;
+  TauCollateQuiesceGuard worker_quiesce;
   static int invocationIndex = -1;
   invocationIndex++;
 
@@ -2004,6 +1977,8 @@ extern "C" int Tau_collate_writeProfile_MPI() {
   return 0;
 }
 extern "C" int Tau_collate_writeProfile_SHMEM() {
+  TauInternalFunctionGuard protects_this_function;
+  TauCollateQuiesceGuard worker_quiesce;
   static int invocationIndex = -1;
   invocationIndex++;
 
