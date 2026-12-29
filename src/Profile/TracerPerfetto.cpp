@@ -761,6 +761,12 @@ static void perfetto_do_init(int init_tid) {
         // while the in-process service flushes to disk.
         args.shmem_size_hint_kb = 16 * 1024;
         args.shmem_page_size_hint_kb = 16;
+        // Apply brief microsecond backpressure instead of immediately dropping
+        // chunks when high-rate multithreaded bursts transiently fill all SMB
+        // pages faster than the in-process service thread drains them, while
+        // still falling back to drop (never aborting) under pathological stalls.
+        args.track_event_buffer_exhausted_policy =
+            perfetto::BufferExhaustedPolicy::kStallThenDrop;
         perfetto::Tracing::Initialize(args);
         perfetto::TrackEvent::Register();
         g_perfetto.backend_initialized.store(true);
@@ -905,16 +911,13 @@ static void perfetto_finalize_locked() {
     int rank = (int)get_rank();
     int debug = TauEnv_get_perfetto_debug();
 
-    // Always dump SDK stats before stopping the session (when debug is on, 
-    // or unconditionally print a summary line)
-    if (debug) {
-        dump_perfetto_trace_stats(rank);
-    }
-
     if (g_perfetto.session) {
         for (int i = 0; i < 2; ++i) {
             g_perfetto.session->FlushBlocking();
             usleep(20000);
+        }
+        if (debug) {
+            dump_perfetto_trace_stats(rank);
         }
         g_perfetto.session->StopBlocking();
         g_perfetto.session.reset();
