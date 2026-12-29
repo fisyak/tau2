@@ -171,17 +171,19 @@ struct PerfettoThreadCounterEntry {
 };
 
 struct PerfettoThreadData {
-    // Hot per-event fields grouped together in the leading cache line.
+    // Hot per-event fields grouped together in the leading 64-byte cache line.
     // local_gen matches g_perfetto.session_gen once this thread has reset its
     // per-session flags, registered its track descriptor, and replayed any
     // pre-init temp_buffers for the current session.
     uint32_t local_gen = 0;
     uint32_t synced_gen = 0;
+    std::atomic<uint32_t> last_write_epoch{0};
     bool track_defined = false;
     bool buffers_written = false;
     bool thread_closed = false;
     bool is_fake = false;
     int64_t os_tid = 0;
+    std::atomic<int64_t> last_writer_os_tid{0};
     uint64_t last_ts_ns = 0;
     // Per-thread event counter avoids global atomic RMW cache-line bouncing;
     // summed across thread_data at finalization.
@@ -244,6 +246,11 @@ struct PerfettoGlobal {
     // Monotonically incremented on TauTracePerfettoReinitialize() so worker
     // threads lazily reset their own per-session flags without cross-thread races.
     std::atomic<uint32_t> session_gen{1};
+    // Monotonically incremented (skipping 0) after every FlushBlocking() so a
+    // cross-thread writer taking over a track (e.g. thread 0 closing idle OpenMP
+    // worker threads at teardown) flushes uncommitted prior-writer SMB chunks
+    // into TraceBufferV2 at most once per epoch before emitting later events.
+    std::atomic<uint32_t> flush_epoch{1};
     bool debug_enabled = false;
     char read_mostly_pad[128];
 
@@ -389,6 +396,65 @@ static inline uint64_t advance_monotonic_ts_ns(PerfettoThreadData* td, uint64_t 
     }
     td->last_ts_ns = ts_ns;
     return ts_ns;
+}
+
+// Advance flush_epoch under global_state_mutex (skipping 0, which means
+// "no events emitted in this session yet").
+static inline void advance_flush_epoch_locked() {
+    uint32_t next_epoch = g_perfetto.flush_epoch.load(std::memory_order_relaxed) + 1;
+    if (next_epoch == 0) next_epoch = 1;
+    g_perfetto.flush_epoch.store(next_epoch, std::memory_order_release);
+}
+
+// Cold-path writer handoff when a different OS thread (and therefore a
+// different Perfetto TraceWriter sequence) emits onto td's tracks (e.g. thread 0
+// closing idle OpenMP workers at teardown, or another thread writing a fake GPU
+// track). Flush uncommitted SMB chunks from the previous writer once per epoch
+// so TraceBufferV2 receives earlier packets before the new writer's later packets.
+static TAU_PERFETTO_NOINLINE void
+handle_track_writer_handoff(PerfettoThreadData* td, int64_t cur_os_tid) {
+    int64_t prev_writer = td->last_writer_os_tid.load(std::memory_order_acquire);
+    if (prev_writer != 0 && prev_writer != cur_os_tid) {
+        uint32_t prev_epoch = td->last_write_epoch.load(std::memory_order_acquire);
+        uint32_t cur_flush = g_perfetto.flush_epoch.load(std::memory_order_acquire);
+        if (prev_epoch != 0 && (int32_t)(cur_flush - prev_epoch) <= 0) {
+            // Commit this thread's own active TraceWriter SMB chunk BEFORE
+            // FlushBlocking() scrapes other threads' uncommitted chunks, so our
+            // subsequent cross-thread events start in a new chunk_id that lands
+            // strictly after the prior writer's scraped chunks in TraceBufferV2.
+            perfetto::TrackEvent::Flush();
+            std::lock_guard<std::mutex> lk(g_perfetto.global_state_mutex);
+            cur_flush = g_perfetto.flush_epoch.load(std::memory_order_relaxed);
+            if ((int32_t)(cur_flush - prev_epoch) <= 0 &&
+                g_perfetto.session &&
+                g_perfetto.initialized.load(std::memory_order_acquire) &&
+                !g_perfetto.finished.load(std::memory_order_acquire)) {
+                g_perfetto.session->FlushBlocking();
+                advance_flush_epoch_locked();
+            }
+        }
+    }
+    td->last_writer_os_tid.store(cur_os_tid, std::memory_order_release);
+    td->last_write_epoch.store(
+        g_perfetto.flush_epoch.load(std::memory_order_relaxed),
+        std::memory_order_release);
+}
+
+// Fast-path guard ensuring cross-sequence writer handoffs on a track preserve
+// chunk commit order. In steady state (same thread, unchanged flush_epoch),
+// executes two relaxed L1 loads and two predicted-not-taken branches with zero
+// stores, barriers, or locks.
+static inline void ensure_track_writer_order(PerfettoThreadData* td, int64_t cur_os_tid) {
+    if (TAU_PERFETTO_UNLIKELY(
+            td->last_writer_os_tid.load(std::memory_order_relaxed) != cur_os_tid)) {
+        handle_track_writer_handoff(td, cur_os_tid);
+        return;
+    }
+    uint32_t cur_flush = g_perfetto.flush_epoch.load(std::memory_order_relaxed);
+    if (TAU_PERFETTO_UNLIKELY(
+            td->last_write_epoch.load(std::memory_order_relaxed) != cur_flush)) {
+        td->last_write_epoch.store(cur_flush, std::memory_order_release);
+    }
 }
 
 static const PerfettoCounterInfo* get_cached_counter_info(uint64_t event_id) {
@@ -871,6 +937,8 @@ static void perfetto_do_init(int init_tid) {
             init_td->buffers_written = false;
             init_td->thread_closed = false;
             init_td->last_ts_ns = 0;
+            init_td->last_writer_os_tid.store(0, std::memory_order_relaxed);
+            init_td->last_write_epoch.store(0, std::memory_order_relaxed);
             init_td->events_emitted.store(0, std::memory_order_relaxed);
             init_td->synced_gen = cur_gen;
             ensure_thread_metadata(rank, init_tid, init_td);
@@ -1087,6 +1155,8 @@ sync_thread_for_session_slow(PerfettoThreadData* td, int tid, int node_id, uint3
         td->buffers_written = false;
         td->thread_closed = false;
         td->last_ts_ns = 0;
+        td->last_writer_os_tid.store(0, std::memory_order_relaxed);
+        td->last_write_epoch.store(0, std::memory_order_relaxed);
         td->events_emitted.store(0, std::memory_order_relaxed);
         td->synced_gen = cur_gen;
     }
@@ -1134,8 +1204,10 @@ static void emit_aggregated_metadata_on_main_thread() {
     if (!td || !td->track_defined || td->os_tid == 0) return;
 
     // Emit at end-of-run (current timestamp) for easy discovery at timeline end
+    const int64_t cur_os_tid = get_current_os_tid_cached();
+    ensure_track_writer_order(td, cur_os_tid);
     uint64_t ts_ns = advance_monotonic_ts_ns(td, current_ts_ns_for_thread(tid));
-    const bool on_default_track = (!td->is_fake && td->os_tid == get_current_os_tid_cached());
+    const bool on_default_track = (!td->is_fake && td->os_tid == cur_os_tid);
     if (on_default_track) {
         TRACE_EVENT_INSTANT("tau_meta", "TAU Metadata", ts_ns,
                             "data", joined.c_str());
@@ -1571,14 +1643,16 @@ void TauTracePerfettoEventWithNodeId(long int ev, x_int64 par, int tid,
     }
 
     // ---- Normal Event Emission Logic ----
+    const int64_t cur_os_tid = get_current_os_tid_cached();
+    const bool on_default_track = (!td->is_fake && td->os_tid == cur_os_tid);
+    ensure_track_writer_order(td, cur_os_tid);
+
     uint64_t actual_ts_us = use_ts ? ts_us : TauTraceGetTimeStamp(tid);
     uint64_t ts_ns = us_to_ns(actual_ts_us);
 
     if (TAU_PERFETTO_UNLIKELY(ts_ns <= td->last_ts_ns)) {
         ts_ns = td->last_ts_ns + 1;
     }
-
-    const bool on_default_track = (!td->is_fake && td->os_tid == get_current_os_tid_cached());
 
     if (TAU_PERFETTO_LIKELY(is_func(kind))) {
         bool is_enter = (par == 1);
@@ -1643,9 +1717,11 @@ void TauTracePerfettoMsg(int send_or_recv, int type, int other_id, int length,
     int dst_rank = is_send ? other_id : my_rank;
 
     uint64_t flow_id = next_mpi_flow_id(is_send, src_rank, dst_rank, type);
+    const int64_t cur_os_tid = get_current_os_tid_cached();
+    const bool on_default_track = (!td->is_fake && td->os_tid == cur_os_tid);
+    ensure_track_writer_order(td, cur_os_tid);
     uint64_t actual_ts_us = use_ts ? ts_us : TauTraceGetTimeStamp(t);
     uint64_t ts_ns = advance_monotonic_ts_ns(td, us_to_ns(actual_ts_us));
-    const bool on_default_track = (!td->is_fake && td->os_tid == get_current_os_tid_cached());
 
     emit_mpi_message(td, on_default_track, is_send, flow_id,
                      src_rank, dst_rank, type, length, ts_ns);
@@ -1674,8 +1750,10 @@ void TauTracePerfettoBarrierAllStart(int tag) {
     if (!td->track_defined) ensure_thread_metadata((int)get_rank(), tid, td);
     if (!td->track_defined || td->os_tid == 0) return;
 
+    const int64_t cur_os_tid = get_current_os_tid_cached();
+    const bool on_default_track = (!td->is_fake && td->os_tid == cur_os_tid);
+    ensure_track_writer_order(td, cur_os_tid);
     uint64_t ts_ns = advance_monotonic_ts_ns(td, current_ts_ns_for_thread(tid));
-    const bool on_default_track = (!td->is_fake && td->os_tid == get_current_os_tid_cached());
     if (on_default_track) {
         TRACE_EVENT_BEGIN("tau_mpi", "MPI_Barrier", ts_ns, "tag", tag);
     } else {
@@ -1697,8 +1775,10 @@ void TauTracePerfettoBarrierAllEnd(int tag) {
     if (!td->track_defined) ensure_thread_metadata((int)get_rank(), tid, td);
     if (!td->track_defined || td->os_tid == 0) return;
 
+    const int64_t cur_os_tid = get_current_os_tid_cached();
+    const bool on_default_track = (!td->is_fake && td->os_tid == cur_os_tid);
+    ensure_track_writer_order(td, cur_os_tid);
     uint64_t ts_ns = advance_monotonic_ts_ns(td, current_ts_ns_for_thread(tid));
-    const bool on_default_track = (!td->is_fake && td->os_tid == get_current_os_tid_cached());
     if (on_default_track) {
         TRACE_EVENT_END("tau_mpi", ts_ns);
     } else {
@@ -1732,9 +1812,11 @@ void TauTracePerfettoRMACollectiveBegin(int tag, int type, int start, int stride
     if (!td->track_defined) ensure_thread_metadata((int)get_rank(), tid, td);
     if (!td->track_defined || td->os_tid == 0) return;
 
+    const int64_t cur_os_tid = get_current_os_tid_cached();
+    const bool on_default_track = (!td->is_fake && td->os_tid == cur_os_tid);
+    ensure_track_writer_order(td, cur_os_tid);
     uint64_t ts_ns = advance_monotonic_ts_ns(td, current_ts_ns_for_thread(tid));
     const char* op = rma_collective_name(type);
-    const bool on_default_track = (!td->is_fake && td->os_tid == get_current_os_tid_cached());
     if (on_default_track) {
         TRACE_EVENT_BEGIN("tau_mpi", perfetto::StaticString{op}, ts_ns, "size", size);
     } else {
@@ -1758,8 +1840,10 @@ void TauTracePerfettoRMACollectiveEnd(int tag, int type, int start, int stride,
     if (!td->track_defined) ensure_thread_metadata((int)get_rank(), tid, td);
     if (!td->track_defined || td->os_tid == 0) return;
 
+    const int64_t cur_os_tid = get_current_os_tid_cached();
+    const bool on_default_track = (!td->is_fake && td->os_tid == cur_os_tid);
+    ensure_track_writer_order(td, cur_os_tid);
     uint64_t ts_ns = advance_monotonic_ts_ns(td, current_ts_ns_for_thread(tid));
-    const bool on_default_track = (!td->is_fake && td->os_tid == get_current_os_tid_cached());
     if (on_default_track) {
         TRACE_EVENT_END("tau_mpi", ts_ns);
     } else {
@@ -1775,9 +1859,14 @@ void TauTracePerfettoRMACollectiveEnd(int tag, int type, int start, int stride,
  * ------------------------------------------------------------------------- */
 void TauTracePerfettoFlushBuffer(int tid){
     TauInternalFunctionGuard guard;
+    if (g_perfetto.initialized.load(std::memory_order_acquire) &&
+        !g_perfetto.finished.load(std::memory_order_acquire)) {
+        perfetto::TrackEvent::Flush();
+    }
     std::lock_guard<std::mutex> lk(g_perfetto.global_state_mutex);
     if (g_perfetto.session && g_perfetto.initialized && !g_perfetto.finished) {
         g_perfetto.session->FlushBlocking();
+        advance_flush_epoch_locked();
     }
     (void)tid;
 }
