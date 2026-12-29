@@ -3669,7 +3669,7 @@ static PureMap& get_pure_map() {
 }
 
 FunctionInfo * Tau_get_function_info_internal(
-    string fname, const char *type,
+    const string & fname, const char *type,
     TauGroup_t group, const char *gr_name,
     bool create = true, bool phase = false, bool signal_safe = false)  {
   /* This is the thread_local cache map, so we can speed up lookups.  If we

@@ -146,7 +146,7 @@ extern "C" int Tau_get_thread_omp_state(int tid);
 
 #if defined(TAU_OPENMP) && !defined(TAU_USE_OMPT)
 extern "C" int Tau_get_thread_omp_state(int tid);
-static string _gTauOmpStatesArray[17] = {
+static const char * const _gTauOmpStateNames[17] = {
   "OMP_UNKNOWN",
   "OMP_OVERHEAD",
   "OMP_WORKING",
@@ -166,12 +166,26 @@ static string _gTauOmpStatesArray[17] = {
   "OMP_TASK_FINISH"
 };
 
+static const string * _initTauOmpStatesTable(void)
+{
+  string * table = new string[17];
+  for (int i = 0; i < 17; ++i) {
+    table[i] = _gTauOmpStateNames[i];
+  }
+  return table;
+}
+
 static const string & gTauOmpStates(int index)
 {
+  /* Materialized once on first use (and intentionally immortal) so libTAU.so
+   * runs zero global std::string constructors/destructors during _dl_init or
+   * __cxa_finalize, and late signals during shutdown cannot read a destroyed
+   * static object. Pre-warmed in Tau_sampling_init() before arming timers. */
+  static const string * const table = _initTauOmpStatesTable();
   if (index >= 1 && index <= 16) {
-    return _gTauOmpStatesArray[index];
+    return table[index];
   }
-  return _gTauOmpStatesArray[0];
+  return table[0];
 }
 
 #endif
@@ -2235,6 +2249,9 @@ int Tau_sampling_init(int tid, pid_t pid)
    * arming any timer to avoid lazy TLS allocation or mutex waits in SIGPROF. */
   tau_in_sampling_handler = 0;
   tau_sampling_thread_exiting = 0;
+#if defined(TAU_OPENMP) && !defined(TAU_USE_OMPT)
+  (void)gTauOmpStates(0);
+#endif
   if (pid == 0) {
 #ifdef TAU_USE_TLS
     tau_sampling_teardown_guard.touch();
