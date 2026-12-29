@@ -32,6 +32,12 @@
 #include <memory_wrapper.h>
 
 
+static void * get_optional_system_function_handle(char const * name)
+{
+  dlerror();
+  return dlsym(RTLD_NEXT, name);
+}
+
 #if 1
 void * get_system_function_handle(char const * name)
 {
@@ -192,7 +198,7 @@ realloc_t get_system_realloc()
 memalign_t get_system_memalign()
 {
 #ifdef HAVE_MEMALIGN
-  return (memalign_t)get_system_function_handle("memalign");
+  return (memalign_t)get_optional_system_function_handle("memalign");
 #else
   return NULL;
 #endif
@@ -201,7 +207,7 @@ memalign_t get_system_memalign()
 posix_memalign_t get_system_posix_memalign()
 {
 #ifdef HAVE_POSIX_MEMALIGN
-  return (posix_memalign_t)get_system_function_handle("posix_memalign");
+  return (posix_memalign_t)get_optional_system_function_handle("posix_memalign");
 #else
   return NULL;
 #endif
@@ -210,7 +216,7 @@ posix_memalign_t get_system_posix_memalign()
 valloc_t get_system_valloc()
 {
 #ifdef HAVE_VALLOC
-  return (valloc_t)get_system_function_handle("valloc");
+  return (valloc_t)get_optional_system_function_handle("valloc");
 #else
   return NULL;
 #endif
@@ -219,7 +225,7 @@ valloc_t get_system_valloc()
 pvalloc_t get_system_pvalloc()
 {
 #ifdef HAVE_PVALLOC
-  return (pvalloc_t)get_system_function_handle("pvalloc");
+  return (pvalloc_t)get_optional_system_function_handle("pvalloc");
 #else
   return NULL;
 #endif
@@ -237,7 +243,7 @@ puts_t get_system_puts()
 malloc_usable_size_t get_system_malloc_usable_size()
 {
 #ifdef __GLIBC__
-  return (malloc_usable_size_t)get_system_function_handle("malloc_usable_size");
+  return (malloc_usable_size_t)get_optional_system_function_handle("malloc_usable_size");
 #else
   return NULL;
 #endif
@@ -246,7 +252,7 @@ malloc_usable_size_t get_system_malloc_usable_size()
 cxa_atexit_t get_system_cxa_atexit()
 {
 #ifdef __GLIBC__
-  return (cxa_atexit_t)get_system_function_handle("__cxa_atexit");
+  return (cxa_atexit_t)get_optional_system_function_handle("__cxa_atexit");
 #else
   return NULL;
 #endif
@@ -255,7 +261,7 @@ cxa_atexit_t get_system_cxa_atexit()
 on_exit_t get_system_on_exit()
 {
 #ifdef __GLIBC__
-  return (on_exit_t)get_system_function_handle("on_exit");
+  return (on_exit_t)get_optional_system_function_handle("on_exit");
 #else
   return NULL;
 #endif
@@ -264,8 +270,7 @@ on_exit_t get_system_on_exit()
 cxa_thread_atexit_impl_t get_system_cxa_thread_atexit_impl()
 {
 #if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 18))
-  dlerror();
-  return (cxa_thread_atexit_impl_t)dlsym(RTLD_NEXT, "__cxa_thread_atexit_impl");
+  return (cxa_thread_atexit_impl_t)get_optional_system_function_handle("__cxa_thread_atexit_impl");
 #else
   return NULL;
 #endif
