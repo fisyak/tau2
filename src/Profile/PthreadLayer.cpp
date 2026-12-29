@@ -212,8 +212,21 @@ int PthreadLayer::GetThreadId(void)
 void PthreadLayer::delete_wrapper_flags_key(void* wrapped) {
   if (wrapped != NULL) {
     int * tmp = (int*)(wrapped);
+    int tid = *tmp;
+#ifndef TAU_TBB_SUPPORT
+    // POSIX invokes pthread_key destructors after glibc's __call_tls_dtors()
+    // (C++11 thread_local destructors). Stop the thread's top-level
+    // ".TAU application" timer here so thread_local destructors stay nested
+    // inside ".TAU application" and their timers/events are included in the
+    // final profile dump.
+    if (tid > 0 && !Tau_global_getLightsOut() && !Tau_is_destroyed()) {
+      pthread_setspecific(PthreadLayer::tauPthreadId, wrapped);
+      Tau_stop_all_timers(tid);
+      pthread_setspecific(PthreadLayer::tauPthreadId, NULL);
+    }
+#endif
     if (TauEnv_get_recycle_threads()) {
-        RtsLayer::recycleThread(*tmp);
+        RtsLayer::recycleThread(tid);
     }
     delete tmp;
   }
@@ -408,18 +421,12 @@ void tau_pthread_function_cleanup_handler(void * args) {
   if (args != wrapper_args->self_ptr) {
       return;
   }
-  // The thread is about to exit, so we stop all the timers on it.
-  // We can't just stop the wrapper timer because if the thread was
-  // canceled early, we may have returned here without stopping
-  // other timers on the stack.
-  Tau_stop_all_timers(Tau_get_thread());
-#ifndef TAU_TBB_SUPPORT
-  // Thread 0 in TBB will not wait for the other threads to finish
-  // (it does not join). DO NOT stop the timer for this thread, but
-  // let thread 0 do that when it shuts down all threads on exit.
-  // See src/wrappers/taupreload/taupreload.c:taupreload_fini() for details
-  Tau_stop_top_level_timer_if_necessary();
-#endif
+  // Stop all timers above ".TAU application" (including the [PTHREAD]
+  // wrapper timer and any unclosed user timers if the thread exited via
+  // pthread_exit/cancellation), while keeping ".TAU application" open until
+  // PthreadLayer::delete_wrapper_flags_key() runs after __call_tls_dtors() so
+  // C++11 thread_local destructors stay nested inside ".TAU application".
+  Tau_stop_non_toplevel_timers(Tau_get_thread());
   delete wrapper_args->pack;
 }
 

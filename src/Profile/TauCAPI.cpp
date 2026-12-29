@@ -1225,6 +1225,10 @@ extern Profiler * Tau_get_timer_at_stack_depth_task(int pos, int tid) {
     return &(getTauThreadFlag(tid).Tau_global_stack[pos]);
 }
 
+/* Thread 0 can stop other threads' timers at teardown while a worker exits,
+ * so serialize timer-stack unwinds across both helpers. */
+static std::mutex tauStopTimersMutex;
+
 extern "C" void Tau_stop_all_timers(int tid)
 {
   if (isOtherThreadInTeardown()) return;
@@ -1233,10 +1237,7 @@ extern "C" void Tau_stop_all_timers(int tid)
   static thread_local bool in_here{false};
   if (in_here) return;
   in_here = true;
-  /* Thread 0 can stop other threads' timers, and they could try to do
-     the same thing at the same time. So lock. */
-  static std::mutex mtx;
-  std::lock_guard<std::mutex> lck (mtx);
+  std::lock_guard<std::mutex> lck (tauStopTimersMutex);
   if (isOtherThreadInTeardown()) {
     in_here = false;
     return;
@@ -1249,6 +1250,35 @@ extern "C" void Tau_stop_all_timers(int tid)
     Tau_stop_timer(p->ThisFunction, tid);
     // Make sure the stack is shrinking
     // Throttling in multi-thread is very goofy right now so this can happen
+    if (getTauThreadFlag(tid).Tau_global_stackpos == stackpos) {
+      getTauThreadFlag(tid).Tau_global_stackpos--;
+    }
+  }
+  in_here = false;
+}
+
+extern "C" void Tau_stop_non_toplevel_timers(int tid)
+{
+  if (isOtherThreadInTeardown()) return;
+  TauInternalFunctionGuard protects_this_function;
+  static thread_local bool in_here{false};
+  if (in_here) return;
+  in_here = true;
+  std::lock_guard<std::mutex> lck (tauStopTimersMutex);
+  if (isOtherThreadInTeardown()) {
+    in_here = false;
+    return;
+  }
+
+  while (getTauThreadFlag(tid).Tau_global_stackpos >= 0) {
+    int stackpos = getTauThreadFlag(tid).Tau_global_stackpos;
+    Profiler * p = getTauThreadFlag(tid).Tau_global_stack + stackpos;
+    if (stackpos == 0 && p->ParentProfiler == NULL &&
+        p->ThisFunction != NULL &&
+        strcmp(p->ThisFunction->GetName(), ".TAU application") == 0) {
+      break;
+    }
+    Tau_stop_timer(p->ThisFunction, tid);
     if (getTauThreadFlag(tid).Tau_global_stackpos == stackpos) {
       getTauThreadFlag(tid).Tau_global_stackpos--;
     }
