@@ -219,9 +219,10 @@ static std::atomic<bool> tauIsDestroyed{false};
  * active) this uses relaxed stores + compiler fences (no stlr / store-buffer
  * drain on ARM64, which would otherwise stall on FunctionInfo array coherence).
  * When tauIsDestroyed is latched, ~TauTimerOpGuard() upgrades to a release
- * store paired with Tau_quiesce_worker_timer_ops()'s 200us drain + acquire
- * poll so Tau_profile_exit_threads(0) never unwinds a worker's Tau_global_stack
- * while that worker is still mid-Start/mid-Stop. */
+ * store paired with Tau_quiesce_worker_timer_ops()'s asymmetric teardown
+ * barrier (tau_quiesce_barrier()) + acquire poll so Tau_profile_exit_threads(0)
+ * never unwinds a worker's Tau_global_stack while that worker is still
+ * mid-Start/mid-Stop. */
 struct TauTimerOpGuard {
   std::atomic<int> *slot;
   TauTimerOpGuard(std::atomic<int> &s, bool active) : slot(active ? &s : NULL) {
@@ -1347,28 +1348,103 @@ extern "C" void Tau_profile_exit_most_threads()
   // DO NOT call Tau_shutdown() - thread 0 is still active
 }
 
+#if defined(__linux__) && defined(SYS_membarrier)
+/* Process-private expedited membarrier registration (Linux >= 4.14).
+ *
+ * Tau_quiesce_worker_timer_ops() only synchronizes threads within the current
+ * process (tauIsDestroyed, per-thread in_timer_op, and Tau_global_stack live
+ * in process-private memory, not cross-process MAP_SHARED mappings). Therefore
+ * MEMBARRIER_CMD_PRIVATE_EXPEDITED (8) provides the exact same Dekker ordering
+ * guarantee as MEMBARRIER_CMD_GLOBAL (1) -- forcing a full smp_mb() via IPI on
+ * every CPU running a thread of this mm_struct, and via context-switch barrier
+ * for descheduled threads -- while avoiding MEMBARRIER_CMD_GLOBAL's system-wide
+ * synchronize_rcu(), which can stall 2-5 s per call on high-core-count Linux
+ * 4.18 (RHEL 8) hosts under load.
+ *
+ * Registration (MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED == 16) MUST run early
+ * while the process is still single-threaded (mm_users == 1): in Linux 4.18,
+ * single-threaded registration takes ~3-15 us, whereas registering after worker
+ * threads spawn still triggers synchronize_rcu() (~2-5 s). Registration state
+ * is inherited across fork() by Linux copy_mm().
+ *
+ * State values: 0 = uninitialized, 1 = registered/ready, -1 = unsupported. */
+static std::atomic<int> tauMembarrierPrivateState{0};
+
+static void tau_register_private_membarrier(void)
+{
+  int expected = 0;
+  if (!tauMembarrierPrivateState.compare_exchange_strong(
+          expected, -1, std::memory_order_acq_rel)) {
+    return;
+  }
+  /* ABI-stable Linux membarrier(2) command constant (avoids requiring newer
+   * <linux/membarrier.h> headers on older distros). */
+  if (syscall(SYS_membarrier, 16 /* MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED */, 0) == 0) {
+    tauMembarrierPrivateState.store(1, std::memory_order_release);
+  }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+/* Run during .init_array before main() and before MPI/OpenMP/CUDA/pthread
+ * worker threads are spawned. */
+__attribute__((constructor))
+static void tau_membarrier_early_init(void)
+{
+  tau_register_private_membarrier();
+}
+#else
+struct TauMembarrierRegistrar {
+  TauMembarrierRegistrar() { tau_register_private_membarrier(); }
+};
+static TauMembarrierRegistrar tauMembarrierRegistrar;
+#endif
+#endif
+
 /* Asymmetric full memory barrier executed only at process teardown so
  * TauTimerOpGuard on the timer hot path needs only relaxed stores and
  * compiler fences (zero stlr/dmb/mfence instructions on any architecture). */
 static void tau_quiesce_barrier(void)
 {
 #if defined(__linux__) && defined(SYS_membarrier)
-  /* MEMBARRIER_CMD_GLOBAL == 1 (Linux >= 4.3, requires no registration). */
-  if (syscall(SYS_membarrier, 1, 0) == 0) {
+  /* Tier 1 (Linux >= 4.14): process-private expedited membarrier (~3-15 us).
+   * If libTAU was dlopen()'d late (after threads started), attempt registration
+   * once so subsequent teardown barriers avoid system-wide synchronize_rcu(). */
+  if (tauMembarrierPrivateState.load(std::memory_order_acquire) == 0) {
+    tau_register_private_membarrier();
+  }
+  if (tauMembarrierPrivateState.load(std::memory_order_acquire) == 1) {
+    if (syscall(SYS_membarrier, 8 /* MEMBARRIER_CMD_PRIVATE_EXPEDITED */, 0) == 0) {
+      return;
+    }
+  }
+  /* Tier 2 (Linux 4.3-4.13): fall back to MEMBARRIER_CMD_GLOBAL (1) when
+   * PRIVATE_EXPEDITED is unavailable on the running kernel. */
+  if (syscall(SYS_membarrier, 1 /* MEMBARRIER_CMD_GLOBAL */, 0) == 0) {
     return;
   }
 #elif defined(TAU_WINDOWS)
+  /* Process-private full barrier across all threads on Windows. */
   FlushProcessWriteBuffers();
   return;
 #endif
 #ifndef TAU_WINDOWS
-  /* Fallback for macOS, BSD, AIX, kernels < 4.3, or seccomp-restricted hosts. */
+  /* Tier 3: fallback for macOS, BSD, AIX, Linux < 4.3, or seccomp-restricted
+   * environments where SYS_membarrier is blocked or absent. */
   usleep(200);
 #endif
 }
 
 static void Tau_quiesce_worker_timer_ops(void)
 {
+  /* Both Tau_destructor_trigger() and Tau_profile_exit_all_threads() invoke
+   * this helper after latching tauIsDestroyed = true. Once workers have been
+   * quiesced once, any subsequent worker entering a timer API sees
+   * isOtherThreadInTeardown() and returns without mutating Tau_global_stack,
+   * so running quiesce a second time is redundant. */
+  static std::atomic<bool> quiesced{false};
+  if (quiesced.exchange(true, std::memory_order_acq_rel)) {
+    return;
+  }
   std::vector<Tau_thread_status_flags *> snapshot;
   {
     std::lock_guard<std::mutex> guard(CAPIVectorMutex);
