@@ -28,6 +28,14 @@
 #include <string>
 #ifndef TAU_WINDOWS
 #include <sys/time.h>
+#include <unistd.h>
+#endif
+#if defined(__linux__)
+#include <sys/syscall.h>
+#elif defined(__APPLE__) || defined(PTHREADS)
+#include <pthread.h>
+#elif defined(TAU_WINDOWS)
+#include <windows.h>
 #endif
 
 
@@ -114,15 +122,47 @@ static IOvector & TheIoWrapEvents()
   return iowrap_events;
 }
 
-/*Constructor ensures main thread identification before main() call
-  Used by checkPassThrough */
-static thread_local bool iowrap_is_main_thread=false;
-struct TagMainThread {
-    TagMainThread() {
-        iowrap_is_main_thread = true;
-    }
-};
-static TagMainThread tag_main_thread_instance;
+/* Identify the process's main thread without mutating a thread_local from a
+ * static constructor: NVHPC nvc++ folds a static constructor writing to a
+ * thread_local bool directly into the .tdata ELF TLS template, causing every
+ * spawned pthread to observe iowrap_is_main_thread == true and track I/O on
+ * thread 0's profiler stack concurrently with the main thread. */
+#if defined(__linux__) && defined(SYS_gettid)
+static inline bool iowrap_is_main_thread(void) {
+    return syscall(SYS_gettid) == getpid();
+}
+#elif defined(__APPLE__)
+static inline bool iowrap_is_main_thread(void) {
+    return pthread_main_np() != 0;
+}
+#elif defined(PTHREADS)
+static pthread_t iowrap_main_pthread = pthread_self();
+static inline bool iowrap_is_main_thread(void) {
+    return pthread_equal(pthread_self(), iowrap_main_pthread) != 0;
+}
+#elif defined(TAU_WINDOWS)
+static DWORD iowrap_main_tid = GetCurrentThreadId();
+static inline bool iowrap_is_main_thread(void) {
+    return GetCurrentThreadId() == iowrap_main_tid;
+}
+#else
+static inline bool iowrap_is_main_thread(void) {
+    return true;
+}
+#endif
+
+/* Per-thread latch for checkPassThrough():
+ *   0 = uninitialized, 1 = ready to track, -1 = ignored or exiting thread.
+ * Zero-initialized in .tbss with no static constructor so every thread starts
+ * at 0 on all compilers. */
+static thread_local signed char iowrap_thread_state = 0;
+
+extern "C"
+void Tau_iowrap_mark_thread_exiting()
+{
+    iowrap_thread_state = -1;
+}
+
 /*********************************************************************
  * return whether we should pass through and not track the IO
  ********************************************************************/
@@ -142,11 +182,6 @@ int Tau_iowrap_checkPassThrough()
         return 1;
     }
 
-    /* Latch for initialization checks. Once the thread is validated or
-     * identified as an ignored runtime daemon thread, skip repeated checks.
-     *  0 = uninitialized, 1 = ready to track, -1 = ignored runtime thread */
-    static thread_local signed char iowrap_thread_state = 0;
-
     if (iowrap_thread_state == 1) {
         return 0;
     }
@@ -164,16 +199,18 @@ int Tau_iowrap_checkPassThrough()
         return 1;
     }
 
+    const bool is_main = iowrap_is_main_thread();
+
     // Do not lazily register threads explicitly ignored by PthreadLayer
     // (e.g., OpenMPI/PMIx/UCX progress threads spawned during PMPI_Init*).
-    if (!iowrap_is_main_thread && RtsLayer::tryThreadId() <= 0 &&
+    if (!is_main && RtsLayer::tryThreadId() <= 0 &&
         Tau_is_current_pthread_ignored()) {
         iowrap_thread_state = -1;
         return 1;
     }
 
     // Thread ready?
-    if (Tau_get_thread() == 0 && !iowrap_is_main_thread) {
+    if (Tau_get_thread() == 0 && !is_main) {
         return 1;
     }
 
@@ -365,7 +402,7 @@ extern "C" void Tau_iowrap_checkInit()
   // this one-time initialization). That would desync any timers already pushed
   // under the implicit id 0 from timers/stops looked up under the new id.
   seen = true;
-  if (!iowrap_is_main_thread &&
+  if (!iowrap_is_main_thread() &&
       !Tau_is_current_pthread_ignored() &&
       Tau_init_check_initialized() && !Tau_global_getLightsOut()) {
     /* Set seen=true before calling functions that may trigger IO.  Without

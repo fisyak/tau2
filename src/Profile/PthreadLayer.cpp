@@ -22,6 +22,7 @@
 #include <Profile/Profiler.h>
 #include <Profile/PthreadLayer.h>
 #include <Profile/TauInit.h>
+#include <Profile/TauIoWrap.h>
 #include <Profile/TauSampling.h>
 
 #include <stdlib.h>
@@ -222,6 +223,10 @@ void PthreadLayer::delete_wrapper_flags_key(void* wrapped) {
     if (tid > 0 && !Tau_global_getLightsOut() && !Tau_is_destroyed()) {
       pthread_setspecific(PthreadLayer::tauPthreadId, wrapped);
       Tau_stop_all_timers(tid);
+      // Suppress any subsequent I/O tracking on this exiting thread (e.g. from
+      // later pthread_key destructors) before clearing tauPthreadId, which
+      // would otherwise make RtsLayer::myThread() fall back to thread 0.
+      Tau_iowrap_mark_thread_exiting();
       pthread_setspecific(PthreadLayer::tauPthreadId, NULL);
     }
 #endif

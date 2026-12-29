@@ -39,6 +39,7 @@ extern "C" {
 void Tau_iowrap_checkInit();
 void *Tau_iowrap_getEvent(event_type type, unsigned int fid);
 int Tau_iowrap_checkPassThrough();
+void Tau_iowrap_mark_thread_exiting();
 void Tau_iowrap_registerEvents(int fid, const char *pathname);
 void Tau_iowrap_unregisterEvents(unsigned int fid);
 void Tau_iowrap_dupEvents(unsigned int oldfid, unsigned int newfid);
