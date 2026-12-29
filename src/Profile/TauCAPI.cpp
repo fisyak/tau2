@@ -43,6 +43,8 @@ using namespace std;
 #include <sys/types.h>
 #include <unistd.h>
 #ifdef __linux__
+#include <errno.h>
+#include <fcntl.h>
 #include <sys/syscall.h>
 #endif
 #endif /* TAU_WINDOWS */
@@ -3596,6 +3598,109 @@ extern "C" void Tau_set_interrupt_interval(int value) {
 
 static std::atomic<int> tau_pthread_tracking_disable_depth{0};
 
+#if defined(__linux__) && !defined(PTHREADS) && defined(SYS_openat) && \
+    defined(SYS_getdents64) && defined(SYS_close) && defined(SYS_gettid)
+#define TAU_TRACK_IGNORED_OS_TIDS 1
+namespace {
+struct tau_linux_dirent64 {
+    uint64_t       d_ino;
+    int64_t        d_off;
+    unsigned short d_reclen;
+    unsigned char  d_type;
+    char           d_name[1];
+};
+
+static constexpr size_t TAU_IGNORED_OS_TIDS_MAX = 256;
+static std::mutex tau_ignored_os_tids_mutex;
+static std::atomic<pid_t> tau_ignored_os_tids_pid{0};
+static std::atomic<size_t> tau_ignored_os_tid_count{0};
+static std::atomic<pid_t> tau_ignored_os_tids[TAU_IGNORED_OS_TIDS_MAX];
+static pid_t tau_pre_disable_os_tids[TAU_IGNORED_OS_TIDS_MAX];
+static size_t tau_pre_disable_os_tid_count = 0;
+static bool tau_pre_disable_snapshot_valid = false;
+
+/* Enumerate live Linux OS thread IDs from /proc/self/task using raw syscalls
+ * and a stack buffer so scanning inside MPI_Init* never allocates heap memory,
+ * never touches dynamic ELF TLS, and never re-enters libTAU-iowrap.so. */
+static size_t tau_scan_proc_self_task(pid_t *out_tids, size_t max_tids, bool *truncated) {
+    *truncated = false;
+    const long fd = syscall(SYS_openat, AT_FDCWD, "/proc/self/task",
+                            O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        return 0;
+    }
+    size_t count = 0;
+    alignas(8) char buf[4096];
+    const size_t name_off = offsetof(tau_linux_dirent64, d_name);
+    for (;;) {
+        const long nread = syscall(SYS_getdents64, fd, buf, sizeof(buf));
+        if (nread < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (nread == 0) {
+            break;
+        }
+        long pos = 0;
+        while (pos + static_cast<long>(name_off) < nread) {
+            tau_linux_dirent64 hdr;
+            memcpy(&hdr, buf + pos, name_off);
+            if (hdr.d_reclen == 0 || pos + static_cast<long>(hdr.d_reclen) > nread) {
+                break;
+            }
+            const char *name = buf + pos + name_off;
+            const size_t max_name = hdr.d_reclen - name_off;
+            if (name[0] >= '1' && name[0] <= '9') {
+                long long val = 0;
+                bool all_digits = true;
+                for (size_t k = 0; k < max_name && name[k] != '\0'; ++k) {
+                    if (name[k] < '0' || name[k] > '9') {
+                        all_digits = false;
+                        break;
+                    }
+                    val = val * 10 + (name[k] - '0');
+                }
+                if (all_digits && val > 0) {
+                    if (count < max_tids) {
+                        out_tids[count++] = static_cast<pid_t>(val);
+                    } else {
+                        *truncated = true;
+                    }
+                }
+            }
+            pos += hdr.d_reclen;
+        }
+    }
+    (void)syscall(SYS_close, fd);
+    return count;
+}
+
+static void tau_record_ignored_os_tid_locked(pid_t tid) {
+    const pid_t pid = getpid();
+    if (tid <= 0 || tid == pid) {
+        return;
+    }
+    size_t count = tau_ignored_os_tid_count.load(std::memory_order_relaxed);
+    if (tau_ignored_os_tids_pid.load(std::memory_order_relaxed) != pid) {
+        count = 0;
+        tau_ignored_os_tid_count.store(0, std::memory_order_release);
+        tau_ignored_os_tids_pid.store(pid, std::memory_order_release);
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (tau_ignored_os_tids[i].load(std::memory_order_relaxed) == tid) {
+            return;
+        }
+    }
+    if (count < TAU_IGNORED_OS_TIDS_MAX) {
+        tau_ignored_os_tids[count].store(tid, std::memory_order_relaxed);
+        tau_ignored_os_tid_count.store(count + 1, std::memory_order_release);
+    }
+}
+} // namespace
+#endif
+
 bool Tau_is_pthread_tracking_enabled() {
     return tau_pthread_tracking_disable_depth.load(std::memory_order_acquire) == 0;
 }
@@ -3603,16 +3708,75 @@ bool Tau_is_pthread_tracking_enabled() {
 bool Tau_is_current_pthread_ignored() {
 #ifdef PTHREADS
     return PthreadLayer::isCurrentThreadIgnored();
+#elif defined(TAU_TRACK_IGNORED_OS_TIDS)
+    const size_t count = tau_ignored_os_tid_count.load(std::memory_order_acquire);
+    if (count == 0) {
+        return false;
+    }
+    const pid_t pid = getpid();
+    if (tau_ignored_os_tids_pid.load(std::memory_order_acquire) != pid) {
+        return false;
+    }
+    const pid_t tid = static_cast<pid_t>(syscall(SYS_gettid));
+    if (tid == pid) {
+        return false;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (tau_ignored_os_tids[i].load(std::memory_order_relaxed) == tid) {
+            return true;
+        }
+    }
+    return false;
 #else
     return false;
 #endif
 }
 
 extern "C" void Tau_disable_pthread_tracking(void) {
-    tau_pthread_tracking_disable_depth.fetch_add(1, std::memory_order_acq_rel);
+    const int prev = tau_pthread_tracking_disable_depth.fetch_add(1, std::memory_order_acq_rel);
+#ifdef TAU_TRACK_IGNORED_OS_TIDS
+    /* On Linux builds without PthreadLayer (e.g., OPENMP/OMPT, OPENMP/OPARI,
+     * MPI-only), snapshot existing OS TIDs before PMPI_Init* so background
+     * runtime daemon threads spawned inside PMPI_Init* (such as Cray MPICH/UCX
+     * async progress or OpenMPI PMIx threads) can be identified and ignored
+     * without intercepting pthread_create. */
+    if (prev == 0) {
+        std::lock_guard<std::mutex> lock(tau_ignored_os_tids_mutex);
+        bool truncated = false;
+        tau_pre_disable_os_tid_count = tau_scan_proc_self_task(
+            tau_pre_disable_os_tids, TAU_IGNORED_OS_TIDS_MAX, &truncated);
+        tau_pre_disable_snapshot_valid = (tau_pre_disable_os_tid_count > 0 && !truncated);
+    }
+#else
+    (void)prev;
+#endif
 }
 
 extern "C" void Tau_enable_pthread_tracking(void) {
+#ifdef TAU_TRACK_IGNORED_OS_TIDS
+    if (tau_pthread_tracking_disable_depth.load(std::memory_order_acquire) == 1) {
+        std::lock_guard<std::mutex> lock(tau_ignored_os_tids_mutex);
+        if (tau_pre_disable_snapshot_valid) {
+            pid_t post_tids[TAU_IGNORED_OS_TIDS_MAX];
+            bool truncated = false;
+            const size_t post_count = tau_scan_proc_self_task(
+                post_tids, TAU_IGNORED_OS_TIDS_MAX, &truncated);
+            for (size_t i = 0; i < post_count; ++i) {
+                bool existed = false;
+                for (size_t j = 0; j < tau_pre_disable_os_tid_count; ++j) {
+                    if (tau_pre_disable_os_tids[j] == post_tids[i]) {
+                        existed = true;
+                        break;
+                    }
+                }
+                if (!existed) {
+                    tau_record_ignored_os_tid_locked(post_tids[i]);
+                }
+            }
+            tau_pre_disable_snapshot_valid = false;
+        }
+    }
+#endif
     int prev = tau_pthread_tracking_disable_depth.load(std::memory_order_relaxed);
     while (prev > 0 && !tau_pthread_tracking_disable_depth.compare_exchange_weak(
             prev, prev - 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
