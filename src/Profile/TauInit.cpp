@@ -129,7 +129,20 @@ void Tau_call_post_init_callbacks() {
     }
 }
 
-// True if TAU is fully initialized
+/* Initialization state progression inside Tau_init_initializeTAU():
+ *   1. Before init: tauInitDone == false, initializing() == 0,
+ *      tau_initialized() == 0, tau_inside_initialize() == 0.
+ *   2. Early init (under tauInitMutex, tauInitOwner == self):
+ *      initializing() = 1, tau_inside_initialize() = 1. Concurrent callers
+ *      wait on tauInitMutex; same-thread re-entry returns immediately.
+ *   3. Timers-ready point (after metrics/GPU init, before top-level timer /
+ *      sampling / metadata / memory-wrapper arming):
+ *      tau_initialized() = 1 (so Tau_init_initializingTAU() == 0 while
+ *      tau_inside_initialize() remains 1).
+ *   4. Init complete: tau_inside_initialize() = 0, tauInitDone = true
+ *      (release store; fast path checks tauInitDone with acquire load). */
+
+// True once TAU has reached the timers-ready point inside Tau_init_initializeTAU()
 int& tau_initialized() {
   static int _tau_initialized = 0;
   return _tau_initialized;

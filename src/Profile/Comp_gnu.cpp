@@ -354,7 +354,8 @@ void __cyg_profile_func_enter(void* func, void* callsite)
   // Serialize one-time TAU + BFD initialization so concurrently starting threads
   // (e.g. OpenMP cold-start inside #pragma omp parallel) wait for init instead
   // of seeing global Tau_init_initializingTAU() == 1 and dropping early timers.
-  // Avoids touching dynamic TLS (__tls_get_addr) before TauInternalFunctionGuard.
+  // Keep fast-path and cold-start guards off foreign-DSO dynamic TLS before
+  // TauInternalFunctionGuard is active.
   if (__builtin_expect(!compGnuInitialized.load(std::memory_order_acquire), 0)) {
     if (compGnuInitThread.load(std::memory_order_acquire) == compGnuSelfThreadToken()) {
       return;
@@ -362,12 +363,13 @@ void __cyg_profile_func_enter(void* func, void* callsite)
 #ifdef TAU_USE_TLS
     // Do not trigger Comp_gnu init mid-way through an external TAU internal/init
     // call on this thread; wait until normal user execution enters.
+    // (_Tau_global_insideTAU lives in libTAU.so's own TLS block.)
     if (Tau_global_get_insideTAU() > 0) return;
 #endif
     // Use a mutex rather than std::call_once because libstdc++'s call_once
-    // accesses dynamic TLS (__once_callable -> __tls_get_addr -> malloc(32))
-    // before TauInternalFunctionGuard is active, causing a false-positive
-    // 32-byte leak under tau_exec -memory.
+    // materializes libstdc++.so's dynamic TLS (__once_callable -> __tls_get_addr
+    // -> malloc(32)) before TauInternalFunctionGuard is active, causing a
+    // false-positive 32-byte leak under tau_exec -memory.
     std::lock_guard<std::mutex> init_lck(compGnuInitMutex);
     if (!compGnuInitialized.load(std::memory_order_acquire)) {
       compGnuInitOnceFn();

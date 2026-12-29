@@ -189,8 +189,8 @@ struct Tau_thread_status_flags {
   int lightsOut = 0;
   std::atomic<int> in_timer_op{0};
   /* Pad to >=128 bytes so per-thread status structs (especially in_timer_op
-   * release stores on the timer hot path) never share a 64B/128B cache line
-   * across threads and cause cross-core false sharing on ARM64/x86_64. */
+   * stores on the timer hot path) never share a 64B/128B cache line across
+   * threads and cause cross-core false sharing on ARM64/x86_64. */
   char _cacheline_pad[128];
 };
 
@@ -1535,6 +1535,14 @@ static void Tau_quiesce_worker_timer_ops(bool permanent)
   }
 }
 
+/* Process-wide unwind and shutdown entry point (invoked by
+ * Tau_destructor_trigger(), taupreload_main(), Comp_*::runOnExit(), and
+ * atexit hooks). Latches permanent TAU_TEARDOWN_DESTROYED in tauTeardownState,
+ * increments tauInTeardownDepth on this thread, and quiesces in-flight worker
+ * TauTimerOpGuard frames via Tau_quiesce_worker_timer_ops(true) before
+ * unwinding all thread stacks (Tau_profile_exit_threads(0)) and flushing
+ * profiles/traces (Tau_shutdown()). Note: lightsOut is set later by
+ * Tau_destructor_trigger() / Tau_shutdown() once teardown output is complete. */
 extern "C" void Tau_profile_exit_all_threads()
 {
   /* Set up an atomic flag to make sure we only do this once,

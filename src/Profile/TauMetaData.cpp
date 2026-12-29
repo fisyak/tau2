@@ -1219,7 +1219,8 @@ static int writeMetaData(Tau_util_outputDevice *out, bool newline, int counter, 
           localRepo.insert(std::make_pair(it->first, it->second));
         }
       }
-      // overwrite with thread-specific data
+      // Merge thread-specific metadata (insert preserves any thread-0 entry
+      // with the same key).
       MetaDataRepo &repoTid = Tau_metadata_getMetaData(tid);
       for (MetaDataRepo::iterator it = repoTid.begin(); it != repoTid.end(); ++it) {
         localRepo.insert(std::make_pair(it->first, it->second));
