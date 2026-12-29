@@ -194,6 +194,34 @@ static void *tau_iowrap_slot___isoc99_vfscanf = NULL;
 static void *tau_iowrap_slot___isoc23_vfscanf = NULL;
 #endif
 #endif
+#if defined(__GLIBC__)
+#if (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 4))
+static void *tau_iowrap_slot___read_chk = NULL;
+static void *tau_iowrap_slot___pread_chk = NULL;
+#ifdef __USE_LARGEFILE64
+static void *tau_iowrap_slot___pread64_chk = NULL;
+#endif
+static void *tau_iowrap_slot___vfprintf_chk = NULL;
+#if (!(defined(TAU_BGP) || defined(TAU_XLC)))
+static void *tau_iowrap_slot___recv_chk = NULL;
+#ifndef _AIX
+static void *tau_iowrap_slot___recvfrom_chk = NULL;
+#endif
+#endif
+#endif /* GLIBC >= 2.4 */
+#if (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 7))
+static void *tau_iowrap_slot___fread_chk = NULL;
+static void *tau_iowrap_slot___fread_unlocked_chk = NULL;
+#ifndef __USE_FILE_OFFSET64
+static void *tau_iowrap_slot___open_2 = NULL;
+static void *tau_iowrap_slot___openat_2 = NULL;
+#endif
+#ifdef __USE_LARGEFILE64
+static void *tau_iowrap_slot___open64_2 = NULL;
+static void *tau_iowrap_slot___openat64_2 = NULL;
+#endif
+#endif /* GLIBC >= 2.7 */
+#endif /* __GLIBC__ */
 
 #if defined(__GNUC__) || defined(__clang__)
 /* Eagerly resolve wrapped libc I/O symbols at library load time so runtime
@@ -272,6 +300,34 @@ static void tau_iowrap_eager_resolve(void) {
   tau_iowrap_load_real_fn(&tau_iowrap_slot___isoc23_vfscanf, "__isoc23_vfscanf");
 #endif
 #endif
+#if defined(__GLIBC__)
+#if (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 4))
+  tau_iowrap_load_real_fn(&tau_iowrap_slot___read_chk, "__read_chk");
+  tau_iowrap_load_real_fn(&tau_iowrap_slot___pread_chk, "__pread_chk");
+#ifdef __USE_LARGEFILE64
+  tau_iowrap_load_real_fn(&tau_iowrap_slot___pread64_chk, "__pread64_chk");
+#endif
+  tau_iowrap_load_real_fn(&tau_iowrap_slot___vfprintf_chk, "__vfprintf_chk");
+#if (!(defined(TAU_BGP) || defined(TAU_XLC)))
+  tau_iowrap_load_real_fn(&tau_iowrap_slot___recv_chk, "__recv_chk");
+#ifndef _AIX
+  tau_iowrap_load_real_fn(&tau_iowrap_slot___recvfrom_chk, "__recvfrom_chk");
+#endif
+#endif
+#endif /* GLIBC >= 2.4 */
+#if (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 7))
+  tau_iowrap_load_real_fn(&tau_iowrap_slot___fread_chk, "__fread_chk");
+  tau_iowrap_load_real_fn(&tau_iowrap_slot___fread_unlocked_chk, "__fread_unlocked_chk");
+#ifndef __USE_FILE_OFFSET64
+  tau_iowrap_load_real_fn(&tau_iowrap_slot___open_2, "__open_2");
+  tau_iowrap_load_real_fn(&tau_iowrap_slot___openat_2, "__openat_2");
+#endif
+#ifdef __USE_LARGEFILE64
+  tau_iowrap_load_real_fn(&tau_iowrap_slot___open64_2, "__open64_2");
+  tau_iowrap_load_real_fn(&tau_iowrap_slot___openat64_2, "__openat64_2");
+#endif
+#endif /* GLIBC >= 2.7 */
+#endif /* __GLIBC__ */
   /* Clear any pending dlerror() left by probing optional absent symbols
    * (e.g., aio_* when librt is not linked) before main() runs. */
   (void)dlerror();
@@ -2334,7 +2390,7 @@ int TAU_IOWRAP_FN(dup)(int oldfd) {
   fd = _dup(oldfd);
   TAU_IOWRAP_RETURN_UNLESS_READY(fd);
 
-  if (fd >= 0 && oldfd >= 0) {
+  if (fd >= 0 && oldfd >= 0 && !Tau_iowrap_checkPassThrough()) {
     Tau_iowrap_checkInit();
     Tau_iowrap_dupEvents((unsigned int)oldfd, (unsigned int)fd);
   }
@@ -2355,7 +2411,7 @@ int TAU_IOWRAP_FN(dup2)(int oldfd, int newfd) {
   newfd = _dup2(oldfd, newfd);
   TAU_IOWRAP_RETURN_UNLESS_READY(newfd);
 
-  if (newfd >= 0 && oldfd >= 0) {
+  if (newfd >= 0 && oldfd >= 0 && !Tau_iowrap_checkPassThrough()) {
     Tau_iowrap_checkInit();
     Tau_iowrap_dupEvents((unsigned int)oldfd, (unsigned int)newfd);
   }
@@ -2431,6 +2487,9 @@ int TAU_IOWRAP_FN(aio_read)(struct aiocb *aiocbp) {
   _aio_read = TAU_IOWRAP_GET_REAL(int (*) (struct aiocb *aiocbp), aio_read);
 
   TAU_IOWRAP_RETURN_UNLESS_READY(_aio_read(aiocbp));
+  if (Tau_iowrap_checkPassThrough()) {
+    return _aio_read(aiocbp);
+  }
   Tau_iowrap_checkInit();
   TAU_PROFILE_TIMER(t, "aio_read()", " ", TAU_IO);
   TAU_PROFILE_START(t);
@@ -2454,6 +2513,9 @@ int TAU_IOWRAP_FN(aio_write)(struct aiocb *aiocbp) {
   _aio_write = TAU_IOWRAP_GET_REAL(int (*) (struct aiocb *aiocbp), aio_write);
 
   TAU_IOWRAP_RETURN_UNLESS_READY(_aio_write(aiocbp));
+  if (Tau_iowrap_checkPassThrough()) {
+    return _aio_write(aiocbp);
+  }
   Tau_iowrap_checkInit();
   TAU_PROFILE_TIMER(t, "aio_write()", " ", TAU_IO);
   TAU_PROFILE_START(t);
@@ -2477,6 +2539,9 @@ int TAU_IOWRAP_FN(aio_error)(const struct aiocb *aiocbp) {
   _aio_error = TAU_IOWRAP_GET_REAL(int (*) (const struct aiocb *aiocbp), aio_error);
 
   TAU_IOWRAP_RETURN_UNLESS_READY(_aio_error(aiocbp));
+  if (Tau_iowrap_checkPassThrough()) {
+    return _aio_error(aiocbp);
+  }
   Tau_iowrap_checkInit();
   TAU_PROFILE_TIMER(t, "aio_error()", " ", TAU_IO);
   TAU_PROFILE_START(t);
@@ -2515,6 +2580,9 @@ ssize_t TAU_IOWRAP_FN(aio_return)(struct aiocb *aiocbp) {
   _aio_return = TAU_IOWRAP_GET_REAL(ssize_t (*) (struct aiocb *aiocbp), aio_return);
 
   TAU_IOWRAP_RETURN_UNLESS_READY(_aio_return(aiocbp));
+  if (Tau_iowrap_checkPassThrough()) {
+    return _aio_return(aiocbp);
+  }
   Tau_iowrap_checkInit();
   TAU_PROFILE_TIMER(t, "aio_return()", " ", TAU_IO);
   TAU_PROFILE_START(t);
@@ -2538,6 +2606,9 @@ int TAU_IOWRAP_FN(aio_suspend)(const struct aiocb * const cblist[], int n, const
   _aio_suspend = TAU_IOWRAP_GET_REAL(int (*) (const struct aiocb * const cblist[], int n, const struct timespec *timeout), aio_suspend);
 
   TAU_IOWRAP_RETURN_UNLESS_READY(_aio_suspend(cblist, n, timeout));
+  if (Tau_iowrap_checkPassThrough()) {
+    return _aio_suspend(cblist, n, timeout);
+  }
   Tau_iowrap_checkInit();
   TAU_PROFILE_TIMER(t, "aio_suspend()", " ", TAU_IO);
   TAU_PROFILE_START(t);
@@ -2561,6 +2632,9 @@ int TAU_IOWRAP_FN(aio_cancel)(int fd, struct aiocb *aiocbp) {
   _aio_cancel = TAU_IOWRAP_GET_REAL(int (*) (int fd, struct aiocb *aiocbp), aio_cancel);
 
   TAU_IOWRAP_RETURN_UNLESS_READY(_aio_cancel(fd, aiocbp));
+  if (Tau_iowrap_checkPassThrough()) {
+    return _aio_cancel(fd, aiocbp);
+  }
   Tau_iowrap_checkInit();
   TAU_PROFILE_TIMER(t, "aio_cancel()", " ", TAU_IO);
   TAU_PROFILE_START(t);
@@ -2585,6 +2659,9 @@ int TAU_IOWRAP_FN(lio_listio)(int mode, struct aiocb * const list[], int nent, s
   _lio_listio = TAU_IOWRAP_GET_REAL(int (*) (int mode, struct aiocb * const list[], int nent, struct sigevent *sig), lio_listio);
 
   TAU_IOWRAP_RETURN_UNLESS_READY(_lio_listio(mode, list, nent, sig));
+  if (Tau_iowrap_checkPassThrough()) {
+    return _lio_listio(mode, list, nent, sig);
+  }
   Tau_iowrap_checkInit();
   TAU_PROFILE_TIMER(t, "lio_listio()", " ", TAU_IO);
   TAU_PROFILE_START(t);
@@ -2638,12 +2715,11 @@ static void tau_iowrap_record_read_metrics(void *bw_event, void *bytes_event,
  * __read_chk
  ********************************************************************/
 ssize_t __read_chk(int fd, void *buf, size_t nbytes, size_t buflen) {
-  static ssize_t (*_read_chk)(int, void *, size_t, size_t) = NULL;
+  ssize_t (*_read_chk)(int, void *, size_t, size_t) =
+      TAU_IOWRAP_GET_REAL(ssize_t (*)(int, void *, size_t, size_t), __read_chk);
   ssize_t ret;
   int saved_errno;
   struct timeval t1, t2;
-
-  tau_iowrap_load_real_fn((void **)&_read_chk, "__read_chk");
 
   if (Tau_iowrap_checkPassThrough()) {
     return _read_chk(fd, buf, nbytes, buflen);
@@ -2686,12 +2762,11 @@ ssize_t __read_chk(int fd, void *buf, size_t nbytes, size_t buflen) {
  * __pread_chk
  ********************************************************************/
 ssize_t __pread_chk(int fd, void *buf, size_t nbytes, __off_t offset, size_t bufsize) {
-  static ssize_t (*_pread_chk)(int, void *, size_t, __off_t, size_t) = NULL;
+  ssize_t (*_pread_chk)(int, void *, size_t, __off_t, size_t) =
+      TAU_IOWRAP_GET_REAL(ssize_t (*)(int, void *, size_t, __off_t, size_t), __pread_chk);
   ssize_t ret;
   int saved_errno;
   struct timeval t1, t2;
-
-  tau_iowrap_load_real_fn((void **)&_pread_chk, "__pread_chk");
 
   if (Tau_iowrap_checkPassThrough()) {
     return _pread_chk(fd, buf, nbytes, offset, bufsize);
@@ -2735,12 +2810,11 @@ ssize_t __pread_chk(int fd, void *buf, size_t nbytes, __off_t offset, size_t buf
  * __pread64_chk
  ********************************************************************/
 ssize_t __pread64_chk(int fd, void *buf, size_t nbytes, __off64_t offset, size_t bufsize) {
-  static ssize_t (*_pread64_chk)(int, void *, size_t, __off64_t, size_t) = NULL;
+  ssize_t (*_pread64_chk)(int, void *, size_t, __off64_t, size_t) =
+      TAU_IOWRAP_GET_REAL(ssize_t (*)(int, void *, size_t, __off64_t, size_t), __pread64_chk);
   ssize_t ret;
   int saved_errno;
   struct timeval t1, t2;
-
-  tau_iowrap_load_real_fn((void **)&_pread64_chk, "__pread64_chk");
 
   if (Tau_iowrap_checkPassThrough()) {
     return _pread64_chk(fd, buf, nbytes, offset, bufsize);
@@ -2784,12 +2858,11 @@ ssize_t __pread64_chk(int fd, void *buf, size_t nbytes, __off64_t offset, size_t
  * __fprintf_chk
  ********************************************************************/
 int __fprintf_chk(FILE *stream, int flag, const char *format, ...) {
-  static int (*_vfprintf_chk)(FILE *, int, const char *, va_list) = NULL;
+  int (*_vfprintf_chk)(FILE *, int, const char *, va_list) =
+      TAU_IOWRAP_GET_REAL(int (*)(FILE *, int, const char *, va_list), __vfprintf_chk);
   va_list arg;
   int ret;
   int saved_errno;
-
-  tau_iowrap_load_real_fn((void **)&_vfprintf_chk, "__vfprintf_chk");
 
   if (Tau_iowrap_checkPassThrough()) {
     va_start(arg, format);
@@ -2854,12 +2927,11 @@ int __fprintf_chk(FILE *stream, int flag, const char *format, ...) {
  * __recv_chk
  ********************************************************************/
 ssize_t __recv_chk(int fd, void *buf, size_t n, size_t buflen, int flags) {
-  static ssize_t (*_recv_chk)(int, void *, size_t, size_t, int) = NULL;
+  ssize_t (*_recv_chk)(int, void *, size_t, size_t, int) =
+      TAU_IOWRAP_GET_REAL(ssize_t (*)(int, void *, size_t, size_t, int), __recv_chk);
   ssize_t ret;
   int saved_errno;
   struct timeval t1, t2;
-
-  tau_iowrap_load_real_fn((void **)&_recv_chk, "__recv_chk");
 
   if (Tau_iowrap_checkPassThrough()) {
     return _recv_chk(fd, buf, n, buflen, flags);
@@ -2896,13 +2968,13 @@ ssize_t __recv_chk(int fd, void *buf, size_t n, size_t buflen, int flags) {
  ********************************************************************/
 ssize_t __recvfrom_chk(int fd, void *buf, size_t n, size_t buflen, int flags,
                        struct sockaddr *addr, socklen_t *addr_len) {
-  static ssize_t (*_recvfrom_chk)(int, void *, size_t, size_t, int,
-                                  struct sockaddr *, socklen_t *) = NULL;
+  ssize_t (*_recvfrom_chk)(int, void *, size_t, size_t, int,
+                           struct sockaddr *, socklen_t *) =
+      TAU_IOWRAP_GET_REAL(ssize_t (*)(int, void *, size_t, size_t, int,
+                                      struct sockaddr *, socklen_t *), __recvfrom_chk);
   ssize_t ret;
   int saved_errno;
   struct timeval t1, t2;
-
-  tau_iowrap_load_real_fn((void **)&_recvfrom_chk, "__recvfrom_chk");
 
   if (Tau_iowrap_checkPassThrough()) {
     return _recvfrom_chk(fd, buf, n, buflen, flags, addr, addr_len);
@@ -2943,14 +3015,13 @@ ssize_t __recvfrom_chk(int fd, void *buf, size_t n, size_t buflen, int flags,
  * __fread_chk
  ********************************************************************/
 size_t __fread_chk(void *ptr, size_t ptrlen, size_t size, size_t n, FILE *stream) {
-  static size_t (*_fread_chk)(void *, size_t, size_t, size_t, FILE *) = NULL;
+  size_t (*_fread_chk)(void *, size_t, size_t, size_t, FILE *) =
+      TAU_IOWRAP_GET_REAL(size_t (*)(void *, size_t, size_t, size_t, FILE *), __fread_chk);
   size_t ret;
   size_t count;
   int saved_errno;
   int fd;
   struct timeval t1, t2;
-
-  tau_iowrap_load_real_fn((void **)&_fread_chk, "__fread_chk");
 
   if (Tau_iowrap_checkPassThrough()) {
     return _fread_chk(ptr, ptrlen, size, n, stream);
@@ -2995,14 +3066,13 @@ size_t __fread_chk(void *ptr, size_t ptrlen, size_t size, size_t n, FILE *stream
  * __fread_unlocked_chk
  ********************************************************************/
 size_t __fread_unlocked_chk(void *ptr, size_t ptrlen, size_t size, size_t n, FILE *stream) {
-  static size_t (*_fread_unlocked_chk)(void *, size_t, size_t, size_t, FILE *) = NULL;
+  size_t (*_fread_unlocked_chk)(void *, size_t, size_t, size_t, FILE *) =
+      TAU_IOWRAP_GET_REAL(size_t (*)(void *, size_t, size_t, size_t, FILE *), __fread_unlocked_chk);
   size_t ret;
   size_t count;
   int saved_errno;
   int fd;
   struct timeval t1, t2;
-
-  tau_iowrap_load_real_fn((void **)&_fread_unlocked_chk, "__fread_unlocked_chk");
 
   if (Tau_iowrap_checkPassThrough()) {
     return _fread_unlocked_chk(ptr, ptrlen, size, n, stream);
@@ -3048,11 +3118,10 @@ size_t __fread_unlocked_chk(void *ptr, size_t ptrlen, size_t size, size_t n, FIL
  * __open_2
  ********************************************************************/
 int __open_2(const char *pathname, int flags) {
-  static int (*_open_2)(const char *, int) = NULL;
+  int (*_open_2)(const char *, int) =
+      TAU_IOWRAP_GET_REAL(int (*)(const char *, int), __open_2);
   int ret;
   int saved_errno;
-
-  tau_iowrap_load_real_fn((void **)&_open_2, "__open_2");
 
   if (Tau_iowrap_checkPassThrough()) {
     return _open_2(pathname, flags);
@@ -3090,11 +3159,10 @@ int __open_2(const char *pathname, int flags) {
  * __openat_2
  ********************************************************************/
 int __openat_2(int dirfd, const char *pathname, int flags) {
-  static int (*_openat_2)(int, const char *, int) = NULL;
+  int (*_openat_2)(int, const char *, int) =
+      TAU_IOWRAP_GET_REAL(int (*)(int, const char *, int), __openat_2);
   int ret;
   int saved_errno;
-
-  tau_iowrap_load_real_fn((void **)&_openat_2, "__openat_2");
 
   if (Tau_iowrap_checkPassThrough()) {
     return _openat_2(dirfd, pathname, flags);
@@ -3134,11 +3202,10 @@ int __openat_2(int dirfd, const char *pathname, int flags) {
  * __open64_2
  ********************************************************************/
 int __open64_2(const char *pathname, int flags) {
-  static int (*_open64_2)(const char *, int) = NULL;
+  int (*_open64_2)(const char *, int) =
+      TAU_IOWRAP_GET_REAL(int (*)(const char *, int), __open64_2);
   int ret;
   int saved_errno;
-
-  tau_iowrap_load_real_fn((void **)&_open64_2, "__open64_2");
 
   if (Tau_iowrap_checkPassThrough()) {
     return _open64_2(pathname, flags);
@@ -3176,11 +3243,10 @@ int __open64_2(const char *pathname, int flags) {
  * __openat64_2
  ********************************************************************/
 int __openat64_2(int dirfd, const char *pathname, int flags) {
-  static int (*_openat64_2)(int, const char *, int) = NULL;
+  int (*_openat64_2)(int, const char *, int) =
+      TAU_IOWRAP_GET_REAL(int (*)(int, const char *, int), __openat64_2);
   int ret;
   int saved_errno;
-
-  tau_iowrap_load_real_fn((void **)&_openat64_2, "__openat64_2");
 
   if (Tau_iowrap_checkPassThrough()) {
     return _openat64_2(dirfd, pathname, flags);

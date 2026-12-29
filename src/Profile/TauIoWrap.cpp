@@ -404,7 +404,10 @@ extern "C" void Tau_iowrap_checkInit()
   seen = true;
   if (!iowrap_is_main_thread() &&
       !Tau_is_current_pthread_ignored() &&
-      Tau_init_check_initialized() && !Tau_global_getLightsOut()) {
+      Tau_is_pthread_tracking_enabled() &&
+      Tau_init_check_initialized() &&
+      !Tau_global_getLightsOut() &&
+      !Tau_is_teardown_active()) {
     /* Set seen=true before calling functions that may trigger IO.  Without
      * this guard, any IO intercepted during Tau_register_thread() (e.g.
      * from the TAU_VERBOSE call inside it) would re-enter this function
