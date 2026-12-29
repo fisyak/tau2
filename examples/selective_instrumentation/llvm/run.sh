@@ -6,7 +6,9 @@ LLVM_CONFIG=${LLVM_CONFIG:-$(command -v llvm-config llvm-config-20 | head -1)}
 LLVM_CXX=${LLVM_CXX:-$(command -v clang++ | head -1)}
 if [ -z "$LLVM_CONFIG" ] || [ -z "$LLVM_CXX" ]; then echo "SKIP llvm: llvm-config or clang++ not found"; exit 77; fi
 work=${SI_WORKDIR:-$(mktemp -d)}
-$LLVM_CXX -w -std=c++17 -DTAU_PROF_CXX -I$($LLVM_CONFIG --includedir) -D__STDC_CONSTANT_MACROS -D__STDC_LIMIT_MACROS \
+RTTI_FLAG=""
+if [ "$($LLVM_CONFIG --has-rtti 2>/dev/null)" = "NO" ]; then RTTI_FLAG="-fno-rtti"; fi
+$LLVM_CXX -w -std=c++17 $RTTI_FLAG -DTAU_PROF_CXX -I$($LLVM_CONFIG --includedir) -D__STDC_CONSTANT_MACROS -D__STDC_LIMIT_MACROS \
   "$here/driver.cpp" $($LLVM_CONFIG --ldflags --libs core support analysis) -o "$work/llvm_driver" || { echo "FAIL llvm: build"; exit 1; }
 status=0
 for sel in "$here"/../common/*.tau; do

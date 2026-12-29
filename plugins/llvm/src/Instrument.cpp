@@ -31,6 +31,7 @@
 #include <ctype.h>
 
 #include "llvm/ADT/Statistic.h" //
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/IRBuilder.h"
@@ -294,6 +295,7 @@ namespace {
         bool callsites;
         bool definitions;
         unsigned minInstructionCount;
+        bool minInstructionCountExplicit;
 
         StringSet<> filesIncl;
         StringSet<> filesExcl;
@@ -577,19 +579,57 @@ namespace {
             return includeFunctionName(prettycallName);
         }
 
+        bool hasExplicitIncludeFilter() const {
+            return !funcsOfInterest.empty() || !funcsOfInterestRegex.empty() ||
+                   !TauRegex.empty() || !TauIRegex.empty();
+        }
+
+        // Portable CFG cycle check (works across all LLVM versions and both
+        // legacy and new pass managers, without requiring LoopAnalysis).
+        static bool functionHasLoop(const Function &fn) {
+            if (fn.empty()) return false;
+            SmallPtrSet<const BasicBlock *, 16> visited;
+            SmallPtrSet<const BasicBlock *, 16> onStack;
+            SmallVector<std::pair<const BasicBlock *, unsigned>, 16> worklist;
+            const BasicBlock *entry = &fn.getEntryBlock();
+            visited.insert(entry);
+            onStack.insert(entry);
+            worklist.push_back({entry, 0u});
+            while (!worklist.empty()) {
+                auto &top = worklist.back();
+                const Instruction *term = top.first->getTerminator();
+                unsigned numSucc = term ? term->getNumSuccessors() : 0u;
+                if (top.second >= numSucc) {
+                    onStack.erase(top.first);
+                    worklist.pop_back();
+                    continue;
+                }
+                const BasicBlock *succ = term->getSuccessor(top.second++);
+                if (onStack.count(succ)) {
+                    return true;
+                }
+                if (visited.insert(succ).second) {
+                    onStack.insert(succ);
+                    worklist.push_back({succ, 0u});
+                }
+            }
+            return false;
+        }
+
         bool includeFunctionName(StringRef prettycallName) {
             // Nothing included/excluded?  Instrument it.
-            if (funcsOfInterest.size() == 0 &&
+            if (!hasExplicitIncludeFilter() &&
                     funcsExcl.size() == 0 &&
-                    funcsOfInterestRegex.size() == 0 &&
                     funcsExclRegex.size() == 0) {
                 if (verbose) errs() << "include everyone, therefore include\n";
                 return true;
             }
 
-            // Exclusion wins over inclusion, also for exact names
+            // Exclusion wins over inclusion, also for exact names.
+            // Pass cli=false so -tau-regex/-tau-iregex (include patterns) are
+            // not treated as exclusions.
             if (funcsExcl.count( prettycallName ) > 0 ||
-                    regexFits( prettycallName, funcsExclRegex, true )) {
+                    regexFits( prettycallName, funcsExclRegex, false )) {
                 if (verbose) errs() << "excluded\n";
                 return false;
             }
@@ -601,7 +641,7 @@ namespace {
     	    }   
 
             // Empty include list: everything not excluded is instrumented
-            if (funcsOfInterest.size() == 0 && funcsOfInterestRegex.size() == 0) {
+            if (!hasExplicitIncludeFilter()) {
                 if (verbose) errs() << "Default - Returning true!\n";
                 return true;
             }
@@ -624,7 +664,7 @@ namespace {
 
         bool maybeSaveForProfiling( Function& fn ) {
             StringRef callName = fn.getName();
-            errs() << callName << "\n";
+            if (verbose) errs() << callName << "\n";
             std::string filename = getFilename( fn );
             StringRef prettycallName = normalize_name(callName);
             unsigned instructionCount = fn.getInstructionCount();
@@ -653,16 +693,24 @@ namespace {
 		    return false;
 	    }
 
-            if( instructionCount < minInstructionCount && prettycallName.compare("main") != 0) {
+            if (verbose) errs() << "Func: '" << prettycallName.str() << "' : ";
+            if (!includeFunction(prettycallName, filename)) {
+                return false;
+            }
+
+            // Under the default instruction-count heuristic, skip trivial
+            // loop-free helpers (< minInstructionCount IR instructions), but
+            // always honor explicit include lists/regexes and never drop
+            // compact loop-containing compute kernels.
+            if( instructionCount < minInstructionCount &&
+                prettycallName.compare("main") != 0 &&
+                !hasExplicitIncludeFilter() &&
+                (minInstructionCountExplicit || !functionHasLoop(fn))) {
                 if (verbose) errs() << "Skipping, only " << instructionCount << " instructions, minimum set to " << minInstructionCount << ".\n";
                 return false;
             }
 
-            if (verbose) errs() << "Func: '" << prettycallName.str() << "' : ";
-            if (includeFunction(prettycallName, filename)) {
-                return true;
-            }
-            return false;
+            return true;
         }
 
         bool maybeSaveForProfiling(CallBase *call, std::vector<CallAndName> &calls) {
@@ -980,7 +1028,8 @@ namespace {
             if (verbose) errs() << "TAU_COMPILER_DEFINITIONS set to "
                 << (definitions ? "true" : "false") << "\n";
             char *mic = getenv("TAU_COMPILER_MIN_INSTRUCTION_COUNT");
-            minInstructionCount = parse_unsigned(mic, 50);
+            minInstructionCountExplicit = (mic != nullptr && *mic != '\0');
+            minInstructionCount = parse_unsigned(minInstructionCountExplicit ? mic : nullptr, 50);
             if (verbose) errs() << "TAU_COMPILER_MIN_INSTRUCTION_COUNT set to "
                 << minInstructionCount << "\n";
 
@@ -1018,15 +1067,17 @@ namespace {
 
 
             // Let's not instrument TAU stuff. They should normally be eliminated because of their instruction count anyway
-            std::string taufuncname = TauStartFunc + '*';
+            std::string taufuncname = TauStartFunc + ".*";
             funcsExclRegex.push_back( std::regex( taufuncname ) );
-            taufuncname = TauStopFunc + '*';
+            taufuncname = TauStopFunc + ".*";
             funcsExclRegex.push_back( std::regex( taufuncname ) );
-            taufuncname = "Tau_init*";
+            taufuncname = "Tau_init.*";
             funcsExclRegex.push_back( std::regex( taufuncname ) );
-            taufuncname = "Tau_shutdown*";
+            taufuncname = "Tau_shutdown.*";
             funcsExclRegex.push_back( std::regex( taufuncname ) );
-            taufuncname = "Tau_set_node*";
+            taufuncname = "Tau_set_node.*";
+            funcsExclRegex.push_back( std::regex( taufuncname ) );
+            taufuncname = "Tau_destructor_trigger.*";
             funcsExclRegex.push_back( std::regex( taufuncname ) );
 
             if(!TauInputFile.empty()) {
