@@ -38,6 +38,7 @@
 #include <atomic>
 #include <vector>
 #include <mutex>
+#include <thread>
 
 #include <tau_internal.h>
 
@@ -174,19 +175,29 @@ extern "C" void Tau_profile_exit_all_threads(void);
 
 static std::atomic<int> executionFinished{0};
 static std::atomic<bool> compGnuInitialized{false};
-static std::once_flag compGnuInitOnce;
-static thread_local bool tlInCompGnuInit = false;
-static thread_local bool tlCompGnuReady = false;
+static std::atomic<uintptr_t> compGnuInitThread{0};
+static std::mutex compGnuInitMutex;
+
+/* Non-zero per-thread token used only during one-time cold-start init to
+ * detect same-thread re-entry without touching dynamic TLS (__tls_get_addr)
+ * before TauInternalFunctionGuard is active. */
+static inline uintptr_t compGnuSelfThreadToken()
+{
+  return static_cast<uintptr_t>(std::hash<std::thread::id>{}(std::this_thread::get_id())) | 1UL;
+}
 
 void runOnExit();
 
 static void compGnuInitOnceFn()
 {
   struct CompGnuInitReentryGuard {
-    bool &flag;
-    explicit CompGnuInitReentryGuard(bool &f) : flag(f) { flag = true; }
-    ~CompGnuInitReentryGuard() { flag = false; }
-  } init_guard(tlInCompGnuInit);
+    CompGnuInitReentryGuard() {
+      compGnuInitThread.store(compGnuSelfThreadToken(), std::memory_order_release);
+    }
+    ~CompGnuInitReentryGuard() {
+      compGnuInitThread.store(0, std::memory_order_release);
+    }
+  } init_guard;
 
   Tau_init_initializeTAU();
 
@@ -304,26 +315,32 @@ void __cyg_profile_func_enter(void* func, void* callsite)
   /* This is the entry point into TAU from compiler-instrumented codes, so
    * make sure that TAU is ready to go before doing anything else! */
 
-  // Don't profile if we're done executing or re-entering on the initializing thread.
-  if (__builtin_expect(
-          executionFinished.load(std::memory_order_relaxed) || tlInCompGnuInit, 0)) {
+  // Don't profile if we're done executing.
+  if (__builtin_expect(executionFinished.load(std::memory_order_relaxed), 0)) {
     return;
   }
 
   // Serialize one-time TAU + BFD initialization so concurrently starting threads
   // (e.g. OpenMP cold-start inside #pragma omp parallel) wait for init instead
   // of seeing global Tau_init_initializingTAU() == 1 and dropping early timers.
-  // Once initialized, tlCompGnuReady avoids any atomic acquire on the hot path.
-  if (__builtin_expect(!tlCompGnuReady, 0)) {
-    if (!compGnuInitialized.load(std::memory_order_acquire)) {
-#ifdef TAU_USE_TLS
-      // Do not trigger Comp_gnu init mid-way through an external TAU internal/init
-      // call on this thread; wait until normal user execution enters.
-      if (Tau_global_get_insideTAU() > 0) return;
-#endif
-      std::call_once(compGnuInitOnce, compGnuInitOnceFn);
+  // Avoids touching dynamic TLS (__tls_get_addr) before TauInternalFunctionGuard.
+  if (__builtin_expect(!compGnuInitialized.load(std::memory_order_acquire), 0)) {
+    if (compGnuInitThread.load(std::memory_order_acquire) == compGnuSelfThreadToken()) {
+      return;
     }
-    tlCompGnuReady = true;
+#ifdef TAU_USE_TLS
+    // Do not trigger Comp_gnu init mid-way through an external TAU internal/init
+    // call on this thread; wait until normal user execution enters.
+    if (Tau_global_get_insideTAU() > 0) return;
+#endif
+    // Use a mutex rather than std::call_once because libstdc++'s call_once
+    // accesses dynamic TLS (__once_callable -> __tls_get_addr -> malloc(32))
+    // before TauInternalFunctionGuard is active, causing a false-positive
+    // 32-byte leak under tau_exec -memory.
+    std::lock_guard<std::mutex> init_lck(compGnuInitMutex);
+    if (!compGnuInitialized.load(std::memory_order_acquire)) {
+      compGnuInitOnceFn();
+    }
   }
 
   // Don't profile if another external path is still initializing or inside TAU.
@@ -499,12 +516,9 @@ void __cyg_profile_func_exit(void* func, void* callsite)
 
   // Don't profile if we're done executing or still initializing.
   if (__builtin_expect(
-          executionFinished.load(std::memory_order_relaxed) || tlInCompGnuInit, 0)) {
+          executionFinished.load(std::memory_order_relaxed) ||
+          !compGnuInitialized.load(std::memory_order_acquire), 0)) {
     return;
-  }
-  if (__builtin_expect(!tlCompGnuReady, 0)) {
-    if (!compGnuInitialized.load(std::memory_order_acquire)) return;
-    tlCompGnuReady = true;
   }
 
   // Don't profile if we're still initializing externally.
