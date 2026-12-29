@@ -95,9 +95,7 @@ posix_memalign_t posix_memalign_system;
 valloc_t valloc_system;
 pvalloc_t pvalloc_system;
 puts_t puts_system;
-#if defined(__GLIBC__)
 static malloc_usable_size_t malloc_usable_size_system = NULL;
-#endif
 #if defined(TAU_MEMORY_WRAPPER_DYNAMIC) && defined(__GLIBC__)
 static cxa_atexit_t cxa_atexit_system = NULL;
 static on_exit_t on_exit_system = NULL;
@@ -120,9 +118,7 @@ static void resolve_all_system_functions_locked(void)
   valloc_t _valloc = get_system_valloc();
   pvalloc_t _pvalloc = get_system_pvalloc();
   puts_t _puts = get_system_puts();
-#if defined(__GLIBC__)
   malloc_usable_size_t _malloc_usable_size = get_system_malloc_usable_size();
-#endif
 #if defined(TAU_MEMORY_WRAPPER_DYNAMIC) && defined(__GLIBC__)
   cxa_atexit_t _cxa_atexit = get_system_cxa_atexit();
   on_exit_t _on_exit = get_system_on_exit();
@@ -141,9 +137,7 @@ static void resolve_all_system_functions_locked(void)
   TAU_MEMWRAP_STORE_REL(&valloc_system, _valloc);
   TAU_MEMWRAP_STORE_REL(&pvalloc_system, _pvalloc);
   TAU_MEMWRAP_STORE_REL(&puts_system, _puts);
-#if defined(__GLIBC__)
   TAU_MEMWRAP_STORE_REL(&malloc_usable_size_system, _malloc_usable_size);
-#endif
 #if defined(TAU_MEMORY_WRAPPER_DYNAMIC) && defined(__GLIBC__)
   TAU_MEMWRAP_STORE_REL(&cxa_atexit_system, _cxa_atexit);
   TAU_MEMWRAP_STORE_REL(&on_exit_system, _on_exit);
@@ -702,7 +696,6 @@ void * reallocarray_wrapper(void * ptr, size_t nmemb, size_t size)
   return realloc_wrapper(ptr, nmemb * size);
 }
 
-#if defined(__GLIBC__)
 size_t malloc_usable_size_wrapper(void * ptr)
 {
   if (!ptr || is_bootstrap(ptr)) {
@@ -722,7 +715,6 @@ size_t malloc_usable_size_wrapper(void * ptr)
   }
   return malloc_usable_size_system(ptr);
 }
-#endif
 
 /*********************************************************************
  * free

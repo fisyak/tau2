@@ -954,11 +954,12 @@ static void perfetto_do_init(int init_tid) {
         g_perfetto.init_rank = rank;
     }
 
-    // Always print init diagnostic to stderr for every rank
-    fprintf(stderr,
-        "TAU_PERFETTO_DIAG[rank=%d]: initialized: pid=%d file=%s buffer=%uKB flush=%ums file_write_period=%ums\n",
-        rank, (int)getpid(), path_buf, buffer_kb, flush_ms, flush_ms);
-    fflush(stderr);
+    if (TauEnv_get_perfetto_debug()) {
+        fprintf(stderr,
+            "TAU_PERFETTO_DIAG[rank=%d]: initialized: pid=%d file=%s buffer=%uKB flush=%ums file_write_period=%ums\n",
+            rank, (int)getpid(), path_buf, buffer_kb, flush_ms, flush_ms);
+        fflush(stderr);
+    }
 
     if (is_rank0()) {
         TAU_VERBOSE("TAU: Perfetto started (rank=%d, buffer=%uKB, flush=%ums, file=%s, pid=%d)\n",
@@ -1070,14 +1071,16 @@ static void perfetto_finalize_locked() {
                 TauEnv_get_perfetto_buffer_size(), TauEnv_get_perfetto_flush_period());
     }
 
-    fprintf(stderr,
-        "TAU_PERFETTO_DIAG[rank=%d]: finalize: pid=%d init_rank=%d events=%lu "
-        "file_bytes=%ld file=%s buffer=%dKB flush=%dms\n",
-        rank, (int)getpid(), g_perfetto.init_rank,
-        (unsigned long)total_events, (long)file_bytes,
-        g_perfetto.per_rank_path.c_str(),
-        TauEnv_get_perfetto_buffer_size(), TauEnv_get_perfetto_flush_period());
-    fflush(stderr);
+    if (debug) {
+        fprintf(stderr,
+            "TAU_PERFETTO_DIAG[rank=%d]: finalize: pid=%d init_rank=%d events=%lu "
+            "file_bytes=%ld file=%s buffer=%dKB flush=%dms\n",
+            rank, (int)getpid(), g_perfetto.init_rank,
+            (unsigned long)total_events, (long)file_bytes,
+            g_perfetto.per_rank_path.c_str(),
+            TauEnv_get_perfetto_buffer_size(), TauEnv_get_perfetto_flush_period());
+        fflush(stderr);
+    }
 
     g_perfetto.finished = true;
     TAU_VERBOSE("TAU: Perfetto finalized (rank=%d, events=%lu, file_bytes=%ld)\n",
@@ -1309,10 +1312,12 @@ void TauTracePerfettoReinitialize(int oldid, int newid, int tid) {
     (void)tid;
     if (!g_perfetto.initialized.load(std::memory_order_acquire)) {
         // Log that reinitialize was called but skipped (init was deferred)
-        fprintf(stderr,
-            "TAU_PERFETTO_DIAG[pid=%d]: reinitialize skipped (not initialized): old=%d new=%d\n",
-            (int)getpid(), oldid, newid);
-        fflush(stderr);
+        if (TauEnv_get_perfetto_debug()) {
+            fprintf(stderr,
+                "TAU_PERFETTO_DIAG[pid=%d]: reinitialize skipped (not initialized): old=%d new=%d\n",
+                (int)getpid(), oldid, newid);
+            fflush(stderr);
+        }
         return;
     }
 
@@ -1352,10 +1357,13 @@ void TauTracePerfettoReinitialize(int oldid, int newid, int tid) {
                     defined_threads.emplace_back(t, tdp);
                 }
             }
-            fprintf(stderr,
-                "TAU_PERFETTO_DIAG[pid=%d]: reinitialize in-place: rank %d -> %d (init_rank was %d, file=%s)\n",
-                (int)getpid(), oldid, newid, prev_init_rank, g_perfetto.per_rank_path.c_str());
-            fflush(stderr);
+            if (TauEnv_get_perfetto_debug()) {
+                fprintf(stderr,
+                    "TAU_PERFETTO_DIAG[pid=%d]: reinitialize in-place: rank %d -> %d (init_rank was %d, file=%s)\n",
+                    (int)getpid(), oldid, newid, prev_init_rank, g_perfetto.per_rank_path.c_str());
+                fflush(stderr);
+            }
+            (void)prev_init_rank;
             TAU_VERBOSE("TAU: Perfetto: Reinitializing in-place: rank %d -> %d\n", oldid, newid);
             updated_in_place = true;
         }
@@ -1377,10 +1385,12 @@ void TauTracePerfettoReinitialize(int oldid, int newid, int tid) {
     {
         std::lock_guard<std::mutex> lk(g_perfetto.global_state_mutex);
 
-        fprintf(stderr,
-            "TAU_PERFETTO_DIAG[pid=%d]: reinitialize: rank %d -> %d (init_rank was %d)\n",
-            (int)getpid(), oldid, newid, g_perfetto.init_rank);
-        fflush(stderr);
+        if (TauEnv_get_perfetto_debug()) {
+            fprintf(stderr,
+                "TAU_PERFETTO_DIAG[pid=%d]: reinitialize: rank %d -> %d (init_rank was %d)\n",
+                (int)getpid(), oldid, newid, g_perfetto.init_rank);
+            fflush(stderr);
+        }
 
         TAU_VERBOSE("TAU: Perfetto: Reinitializing: rank %d -> %d\n", oldid, newid);
 

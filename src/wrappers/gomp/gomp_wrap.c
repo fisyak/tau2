@@ -116,6 +116,8 @@ static void tau_gomp_wrap_init(void)
             TAU_GOMP_STORE_REL(&_real_pthread_create_slot, fn);
         }
     }
+    /* Clear any pending dlerror() left by probing absent symbols. */
+    (void)dlerror();
 }
 #endif
 

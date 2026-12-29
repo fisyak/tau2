@@ -28,8 +28,10 @@
 #include <signal.h>
 #include <atomic>
 #include <mutex>
-#include <thread>
 #include <stdint.h>
+#ifndef TAU_WINDOWS
+#include <pthread.h>
+#endif
 //#if !defined(TAU_WINDOWS) && !defined(TAU_ANDROID)
 //#include <ucontext.h>
 //#endif //TAU_WINDOWS
@@ -710,7 +712,12 @@ static std::mutex tauInitMutex;
 
 static inline uintptr_t tauInitSelfToken()
 {
-  return static_cast<uintptr_t>(std::hash<std::thread::id>{}(std::this_thread::get_id())) | 1UL;
+#if defined(TAU_WINDOWS)
+  uintptr_t id = static_cast<uintptr_t>(GetCurrentThreadId());
+#else
+  uintptr_t id = static_cast<uintptr_t>(pthread_self());
+#endif
+  return id ? id : static_cast<uintptr_t>(1);
 }
 
 #if defined(__GNUC__) || defined(__clang__)

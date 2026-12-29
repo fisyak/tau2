@@ -34,8 +34,13 @@
 
 static void * get_optional_system_function_handle(char const * name)
 {
+  void * handle;
   dlerror();
-  return dlsym(RTLD_NEXT, name);
+  handle = dlsym(RTLD_NEXT, name);
+  if (!handle) {
+    (void)dlerror();
+  }
+  return handle;
 }
 
 #if 1

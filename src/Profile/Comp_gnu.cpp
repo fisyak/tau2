@@ -38,7 +38,9 @@
 #include <atomic>
 #include <vector>
 #include <mutex>
-#include <thread>
+#ifndef TAU_WINDOWS
+#include <pthread.h>
+#endif
 
 #include <tau_internal.h>
 
@@ -207,7 +209,12 @@ static std::mutex compGnuInitMutex;
  * before TauInternalFunctionGuard is active. */
 static inline uintptr_t compGnuSelfThreadToken()
 {
-  return static_cast<uintptr_t>(std::hash<std::thread::id>{}(std::this_thread::get_id())) | 1UL;
+#if defined(TAU_WINDOWS)
+  uintptr_t id = static_cast<uintptr_t>(GetCurrentThreadId());
+#else
+  uintptr_t id = static_cast<uintptr_t>(pthread_self());
+#endif
+  return id ? id : static_cast<uintptr_t>(1);
 }
 
 void runOnExit();

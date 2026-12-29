@@ -185,6 +185,15 @@ static void *tau_iowrap_slot_aio_return = NULL;
 static void *tau_iowrap_slot_aio_suspend = NULL;
 static void *tau_iowrap_slot_aio_cancel = NULL;
 static void *tau_iowrap_slot_lio_listio = NULL;
+#if defined(__GLIBC__) && defined(__GNUC__)
+static void *tau_iowrap_slot_vfscanf = NULL;
+#if (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 7))
+static void *tau_iowrap_slot___isoc99_vfscanf = NULL;
+#endif
+#if (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 38))
+static void *tau_iowrap_slot___isoc23_vfscanf = NULL;
+#endif
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 /* Eagerly resolve wrapped libc I/O symbols at library load time so runtime
@@ -254,6 +263,18 @@ static void tau_iowrap_eager_resolve(void) {
   tau_iowrap_load_real_fn(&tau_iowrap_slot_aio_suspend, "aio_suspend");
   tau_iowrap_load_real_fn(&tau_iowrap_slot_aio_cancel, "aio_cancel");
   tau_iowrap_load_real_fn(&tau_iowrap_slot_lio_listio, "lio_listio");
+#if defined(__GLIBC__) && defined(__GNUC__)
+  tau_iowrap_load_real_fn(&tau_iowrap_slot_vfscanf, "vfscanf");
+#if (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 7))
+  tau_iowrap_load_real_fn(&tau_iowrap_slot___isoc99_vfscanf, "__isoc99_vfscanf");
+#endif
+#if (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 38))
+  tau_iowrap_load_real_fn(&tau_iowrap_slot___isoc23_vfscanf, "__isoc23_vfscanf");
+#endif
+#endif
+  /* Clear any pending dlerror() left by probing optional absent symbols
+   * (e.g., aio_* when librt is not linked) before main() runs. */
+  (void)dlerror();
 }
 #endif
 #endif
@@ -601,10 +622,10 @@ static int tau_iowrap_vfscanf_common(
 #if defined(__GLIBC__) && defined(__GNUC__)
 int tau_iowrap_fscanf_plain(FILE *stream, const char *format, ...) __asm__("fscanf");
 int tau_iowrap_fscanf_plain(FILE *stream, const char *format, ...) {
-  static int (*_vfscanf)(FILE *, const char *, va_list) = NULL;
+  int (*_vfscanf)(FILE *, const char *, va_list) =
+      TAU_IOWRAP_GET_REAL(int (*)(FILE *, const char *, va_list), vfscanf);
   va_list arg;
   int ret;
-  tau_iowrap_load_real_fn((void **)&_vfscanf, "vfscanf");
   va_start(arg, format);
   ret = tau_iowrap_vfscanf_common(_vfscanf, stream, format, arg);
   va_end(arg);
@@ -614,10 +635,10 @@ int tau_iowrap_fscanf_plain(FILE *stream, const char *format, ...) {
 #if (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 7))
 int tau_iowrap_isoc99_fscanf(FILE *stream, const char *format, ...) __asm__("__isoc99_fscanf");
 int tau_iowrap_isoc99_fscanf(FILE *stream, const char *format, ...) {
-  static int (*_isoc99_vfscanf)(FILE *, const char *, va_list) = NULL;
+  int (*_isoc99_vfscanf)(FILE *, const char *, va_list) =
+      TAU_IOWRAP_GET_REAL(int (*)(FILE *, const char *, va_list), __isoc99_vfscanf);
   va_list arg;
   int ret;
-  tau_iowrap_load_real_fn((void **)&_isoc99_vfscanf, "__isoc99_vfscanf");
   va_start(arg, format);
   ret = tau_iowrap_vfscanf_common(_isoc99_vfscanf, stream, format, arg);
   va_end(arg);
@@ -628,10 +649,10 @@ int tau_iowrap_isoc99_fscanf(FILE *stream, const char *format, ...) {
 #if (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 38))
 int tau_iowrap_isoc23_fscanf(FILE *stream, const char *format, ...) __asm__("__isoc23_fscanf");
 int tau_iowrap_isoc23_fscanf(FILE *stream, const char *format, ...) {
-  static int (*_isoc23_vfscanf)(FILE *, const char *, va_list) = NULL;
+  int (*_isoc23_vfscanf)(FILE *, const char *, va_list) =
+      TAU_IOWRAP_GET_REAL(int (*)(FILE *, const char *, va_list), __isoc23_vfscanf);
   va_list arg;
   int ret;
-  tau_iowrap_load_real_fn((void **)&_isoc23_vfscanf, "__isoc23_vfscanf");
   va_start(arg, format);
   ret = tau_iowrap_vfscanf_common(_isoc23_vfscanf, stream, format, arg);
   va_end(arg);

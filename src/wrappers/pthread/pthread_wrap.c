@@ -238,6 +238,8 @@ static void tau_pthread_wrap_init(void)
     if (fn) TAU_PTHREAD_STORE_REL(&_real_pthread_barrier_wait, (pthread_barrier_wait_p)fn);
   }
 #endif
+  /* Clear any pending dlerror() left by probing absent pthread symbols. */
+  (void)dlerror();
 }
 #endif
 

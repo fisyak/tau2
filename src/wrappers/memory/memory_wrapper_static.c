@@ -179,12 +179,10 @@ void * __wrap_memalign(size_t alignment, size_t size)
   return memalign_wrapper(alignment, size);
 }
 
-#ifdef HAVE_ALIGNED_ALLOC
 void * __wrap_aligned_alloc(size_t alignment, size_t size)
 {
   return aligned_alloc_wrapper(alignment, size);
 }
-#endif
 
 int __wrap_posix_memalign(void **ptr, size_t alignment, size_t size)
 {
@@ -201,12 +199,10 @@ void * __wrap_reallocarray(void * ptr, size_t nmemb, size_t size)
   return reallocarray_wrapper(ptr, nmemb, size);
 }
 
-#ifdef __GLIBC__
 size_t __wrap_malloc_usable_size(void * ptr)
 {
   return malloc_usable_size_wrapper(ptr);
 }
-#endif
 
 void * __wrap_valloc(size_t size)
 {
