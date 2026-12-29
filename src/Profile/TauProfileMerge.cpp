@@ -171,10 +171,20 @@ FILE *Tau_create_merged_profile(const char *profiledir, const char *profile_pref
   return f; 
 }
 
+namespace {
+struct TauMergedProfileQuiesceGuard {
+  TauMergedProfileQuiesceGuard() { Tau_begin_worker_quiesce(); }
+  ~TauMergedProfileQuiesceGuard() { Tau_end_worker_quiesce(); }
+};
+} // namespace
+
 int Tau_mergeProfiles_MPI()
 {
   // Protect TAU from itself
   TauInternalFunctionGuard protects_this_function;
+  // Quiesce worker threads across snapshot/unification (nested no-op if the
+  // caller such as MPI_Finalize already holds a worker-quiesce scope).
+  TauMergedProfileQuiesceGuard worker_quiesce;
 
   FILE *f;
   FILE *fa = (FILE *)NULL; /* for TAU_ANONYMIZE=1 */
@@ -537,6 +547,7 @@ int Tau_mergeProfiles_SHMEM()
 {
   // Protect TAU from itself
   TauInternalFunctionGuard protects_this_function;
+  TauMergedProfileQuiesceGuard worker_quiesce;
 
   FILE *f;
   FILE *fa = (FILE *)NULL; /* for TAU_ANONYMIZE=1 */

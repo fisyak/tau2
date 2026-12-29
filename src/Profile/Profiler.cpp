@@ -1396,9 +1396,18 @@ int TauProfiler_updateIntermediateStatistics(int tid)
 	  // iterate over the counters
           for (c = 0; c < Tau_Global_numCounters; c++) {
             // first, get the amount of time elapsed since this function started
-            inclusiveToAdd[c] = currentTime[c] - current->getStartValues()[c];
+            // (clamp at 0 in case a cross-thread snapshot read a stale cached PAPI value)
+            double elapsed = currentTime[c] - current->getStartValues()[c];
+            if (elapsed < 0.0) {
+              elapsed = 0.0;
+            }
+            double childElapsed = prevStartTime[c];
+            if (childElapsed > elapsed) {
+              childElapsed = elapsed;
+            }
+            inclusiveToAdd[c] = elapsed;
             // second, update the "dump" profile exclusive value
-            excltime[c] += inclusiveToAdd[c] - prevStartTime[c];
+            excltime[c] += inclusiveToAdd[c] - childElapsed;
             // *CWL* - followup to the data structure insanity issues
 	    // *KAH* - this is probably a bad idea?
             //ExclTime[c] += inclusiveToAdd[c] - prevStartTime[c];
@@ -1415,7 +1424,8 @@ int TauProfiler_updateIntermediateStatistics(int tid)
 	  // get the start time for this "child" function.
 	  // The goal is to get the start time for the immediate child of "fi".
           for (c = 0; c < Tau_Global_numCounters; c++) {
-            prevStartTime[c] = currentTime[c] - current->getStartValues()[c];
+            double childElapsed = currentTime[c] - current->getStartValues()[c];
+            prevStartTime[c] = (childElapsed > 0.0) ? childElapsed : 0.0;
           }
 	}
       }

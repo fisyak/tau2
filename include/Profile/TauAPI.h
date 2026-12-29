@@ -871,6 +871,8 @@ void Tau_traced_api_call_exit();
 int Tau_time_traced_api_call();
 void Tau_disable_pthread_tracking(void);
 void Tau_enable_pthread_tracking(void);
+void Tau_begin_worker_quiesce(void);
+void Tau_end_worker_quiesce(void);
 
 #ifdef __cplusplus
 /* Include the C++ API header */
@@ -893,6 +895,7 @@ void Tau_enable_pthread_tracking(void);
 bool Tau_is_pthread_tracking_enabled();
 bool Tau_is_current_pthread_ignored();
 bool Tau_is_destroyed();
+bool Tau_is_teardown_active();
 bool Tau_is_other_thread_in_teardown();
 #endif
 

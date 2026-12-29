@@ -176,7 +176,7 @@ int Tau_iowrap_checkPassThrough()
      * PMPI_Session_init from touching ELF dynamic TLS (__tls_get_addr /
      * _dl_load_lock) while the main thread may hold _dl_load_lock inside dlopen(). */
     if (lightsOut.load(std::memory_order_relaxed) ||
-        Tau_is_destroyed() ||
+        Tau_is_teardown_active() ||
         !Tau_is_pthread_tracking_enabled() ||
         (Tau_global_get_insideTAU() > 0)) {
         return 1;

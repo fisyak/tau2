@@ -15,6 +15,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <limits.h>
 
 #ifdef TAU_DOT_H_LESS_HEADERS
@@ -207,22 +208,28 @@ struct Tau_thread_status_flags {
  * glibc's _dl_update_slotinfo() during TLS DTV updates, and so all
  * threads observe shutdown immediately. */
 static std::atomic<int> lightsOut{0};
-/* Process-wide teardown latch set once Tau_destructor_trigger() or
- * Tau_profile_exit_all_threads() begins unwinding all threads and writing
- * profiles. Stored next to lightsOut in the same read-mostly cache line so
- * timer entry/exit checks incur near-zero overhead while immediately blocking
- * unjoined runtime/worker threads from racing with teardown. */
-static std::atomic<bool> tauIsDestroyed{false};
+/* Process-wide teardown / worker-freeze bitmask stored next to lightsOut in
+ * the same read-mostly cache line so timer entry/exit checks remain a single
+ * relaxed atomic load with zero extra hot-path overhead:
+ *   - Bit 0 (TAU_TEARDOWN_DESTROYED): permanent process-wide teardown latched
+ *     by Tau_destructor_trigger() / Tau_profile_exit_all_threads().
+ *   - Bits 1..31 (refcount stepped by TAU_TEARDOWN_FREEZE_STEP): temporary
+ *     scoped worker freeze used around Tau_profile_exit_most_threads() and
+ *     merged-profile serialization (TAU_FORMAT_MERGED in MPI_Finalize /
+ *     SHMEM) so live worker/daemon threads cannot mutate stacks or recreate
+ *     .TAU application while thread 0 unwinds and dumps their profiles. */
+static constexpr uint32_t TAU_TEARDOWN_DESTROYED = 1U;
+static constexpr uint32_t TAU_TEARDOWN_FREEZE_STEP = 2U;
+static std::atomic<uint32_t> tauTeardownState{0};
 
 /* Single-writer per-thread RAII marker indicating a non-teardown thread is
- * actively mutating its own timer stack. On the normal hot path (teardown not
- * active) this uses relaxed stores + compiler fences (no stlr / store-buffer
- * drain on ARM64, which would otherwise stall on FunctionInfo array coherence).
- * When tauIsDestroyed is latched, ~TauTimerOpGuard() upgrades to a release
- * store paired with Tau_quiesce_worker_timer_ops()'s asymmetric teardown
- * barrier (tau_quiesce_barrier()) + acquire poll so Tau_profile_exit_threads(0)
- * never unwinds a worker's Tau_global_stack while that worker is still
- * mid-Start/mid-Stop. */
+ * actively mutating its own timer stack. On the normal hot path (teardown and
+ * worker-freeze inactive) this uses relaxed stores + compiler fences (no stlr /
+ * store-buffer drain on ARM64, which would otherwise stall on FunctionInfo
+ * array coherence). When tauTeardownState != 0, ~TauTimerOpGuard() upgrades
+ * to a release store paired with Tau_quiesce_worker_timer_ops()'s asymmetric
+ * barrier (tau_quiesce_barrier()) + acquire poll so cross-thread unwinds never
+ * race with a worker that is mid-Start/mid-Stop. */
 struct TauTimerOpGuard {
   std::atomic<int> *slot;
   TauTimerOpGuard(std::atomic<int> &s, bool active) : slot(active ? &s : NULL) {
@@ -235,7 +242,7 @@ struct TauTimerOpGuard {
     if (slot) {
       std::atomic_signal_fence(std::memory_order_acq_rel);
       const int next = slot->load(std::memory_order_relaxed) - 1;
-      if (TAU_CAPI_UNLIKELY(tauIsDestroyed.load(std::memory_order_relaxed))) {
+      if (TAU_CAPI_UNLIKELY(tauTeardownState.load(std::memory_order_relaxed) != 0)) {
         slot->store(next, std::memory_order_release);
       } else {
         slot->store(next, std::memory_order_relaxed);
@@ -338,19 +345,24 @@ __declspec(thread) int _Tau_global_insideTAU = 0;
 #elif defined (TAU_USE_PGS)
 #include "TauPthreadGlobal.h"
 #endif
-static thread_local bool tauInTeardownThread = false;
+static thread_local int tauInTeardownDepth = 0;
 
 static inline bool isOtherThreadInTeardown() {
-    return TAU_CAPI_UNLIKELY(tauIsDestroyed.load(std::memory_order_relaxed)) &&
-           !tauInTeardownThread;
+    return TAU_CAPI_UNLIKELY(tauTeardownState.load(std::memory_order_relaxed) != 0) &&
+           tauInTeardownDepth == 0;
 }
 
 bool Tau_is_destroyed(void) {
-    return tauIsDestroyed.load(std::memory_order_acquire);
+    return (tauTeardownState.load(std::memory_order_acquire) & TAU_TEARDOWN_DESTROYED) != 0;
+}
+
+bool Tau_is_teardown_active(void) {
+    return tauTeardownState.load(std::memory_order_acquire) != 0;
 }
 
 bool Tau_is_other_thread_in_teardown(void) {
-    return tauIsDestroyed.load(std::memory_order_acquire) && !tauInTeardownThread;
+    return tauTeardownState.load(std::memory_order_acquire) != 0 &&
+           tauInTeardownDepth == 0;
 }
 
 static void Tau_stack_checkInit() {
@@ -610,7 +622,7 @@ static void Tau_start_timer_impl(void *functionInfo, int phase, int tid, bool re
   TauInternalFunctionGuard protects_this_function;
   Tau_thread_status_flags& flags = getTauThreadFlag(tid);
   TauTimerOpGuard timer_op_guard(
-      flags.in_timer_op, !tauInTeardownThread && !flags.Tau_is_thread_fake_for_task_api);
+      flags.in_timer_op, tauInTeardownDepth == 0 && !flags.Tau_is_thread_fake_for_task_api);
   if (isOtherThreadInTeardown()) return;
   // Hoist once: env_ebs_enabled is an init-time constant
   const int ebs_enabled = TauEnv_get_ebs_enabled();
@@ -816,7 +828,7 @@ extern "C" void Tau_lite_start_timer(void *functionInfo, int phase)
     // Cache the per-thread flags reference once to avoid repeated TLS resolution.
     Tau_thread_status_flags& flags = getTauThreadFlag(tid);
     TauTimerOpGuard timer_op_guard(
-        flags.in_timer_op, !tauInTeardownThread && !flags.Tau_is_thread_fake_for_task_api);
+        flags.in_timer_op, tauInTeardownDepth == 0 && !flags.Tau_is_thread_fake_for_task_api);
     if (isOtherThreadInTeardown()) return;
     // move the stack pointer
     //printf("Incrementing stack pointer at 521 for tid:%d\n",tid);
@@ -924,7 +936,7 @@ extern "C" void Tau_stop_timer(void *function_info, int tid ) {
   TauInternalFunctionGuard protects_this_function;
   Tau_thread_status_flags& flags = getTauThreadFlag(tid);
   TauTimerOpGuard timer_op_guard(
-      flags.in_timer_op, !tauInTeardownThread && !flags.Tau_is_thread_fake_for_task_api);
+      flags.in_timer_op, tauInTeardownDepth == 0 && !flags.Tau_is_thread_fake_for_task_api);
   if (isOtherThreadInTeardown()) return;
   const int ebs_enabled = TauEnv_get_ebs_enabled();
 
@@ -1119,7 +1131,7 @@ extern "C" void Tau_lite_stop_timer(void *function_info)
     int tid = RtsLayer::myThread();
     Tau_thread_status_flags& flags = getTauThreadFlag(tid);
     TauTimerOpGuard timer_op_guard(
-        flags.in_timer_op, !tauInTeardownThread && !flags.Tau_is_thread_fake_for_task_api);
+        flags.in_timer_op, tauInTeardownDepth == 0 && !flags.Tau_is_thread_fake_for_task_api);
     if (isOtherThreadInTeardown()) return;
     double timeStamp[TAU_MAX_COUNTERS] = { 0 };
     double delta[TAU_MAX_COUNTERS] = { 0 };
@@ -1342,9 +1354,35 @@ inline void Tau_profile_exit_threads(int begin_index)
   }
 }
 
+static void Tau_quiesce_worker_timer_ops(bool permanent);
+
+extern "C" void Tau_begin_worker_quiesce(void)
+{
+  ++tauInTeardownDepth;
+  tauTeardownState.fetch_add(TAU_TEARDOWN_FREEZE_STEP, std::memory_order_seq_cst);
+  if (tauInTeardownDepth == 1) {
+    Tau_quiesce_worker_timer_ops(false);
+  }
+}
+
+extern "C" void Tau_end_worker_quiesce(void)
+{
+  uint32_t cur = tauTeardownState.load(std::memory_order_relaxed);
+  while (cur >= TAU_TEARDOWN_FREEZE_STEP &&
+         !tauTeardownState.compare_exchange_weak(
+             cur, cur - TAU_TEARDOWN_FREEZE_STEP,
+             std::memory_order_acq_rel, std::memory_order_relaxed)) {
+  }
+  if (tauInTeardownDepth > 0) {
+    --tauInTeardownDepth;
+  }
+}
+
 extern "C" void Tau_profile_exit_most_threads()
 {
+  Tau_begin_worker_quiesce();
   Tau_profile_exit_threads(1);
+  Tau_end_worker_quiesce();
   // DO NOT call Tau_shutdown() - thread 0 is still active
 }
 
@@ -1352,7 +1390,7 @@ extern "C" void Tau_profile_exit_most_threads()
 /* Process-private expedited membarrier registration (Linux >= 4.14).
  *
  * Tau_quiesce_worker_timer_ops() only synchronizes threads within the current
- * process (tauIsDestroyed, per-thread in_timer_op, and Tau_global_stack live
+ * process (tauTeardownState, per-thread in_timer_op, and Tau_global_stack live
  * in process-private memory, not cross-process MAP_SHARED mappings). Therefore
  * MEMBARRIER_CMD_PRIVATE_EXPEDITED (8) provides the exact same Dekker ordering
  * guarantee as MEMBARRIER_CMD_GLOBAL (1) -- forcing a full smp_mb() via IPI on
@@ -1434,29 +1472,41 @@ static void tau_quiesce_barrier(void)
 #endif
 }
 
-static void Tau_quiesce_worker_timer_ops(void)
+static void Tau_quiesce_worker_timer_ops(bool permanent)
 {
-  /* Both Tau_destructor_trigger() and Tau_profile_exit_all_threads() invoke
-   * this helper after latching tauIsDestroyed = true. Once workers have been
-   * quiesced once, any subsequent worker entering a timer API sees
-   * isOtherThreadInTeardown() and returns without mutating Tau_global_stack,
-   * so running quiesce a second time is redundant. */
-  static std::atomic<bool> quiesced{false};
-  if (quiesced.exchange(true, std::memory_order_acq_rel)) {
+  /* Serialize concurrent quiesce callers (e.g., Tau_destructor_trigger(),
+   * Tau_profile_exit_all_threads(), and Tau_begin_worker_quiesce()) via a
+   * plain mutex rather than a non-blocking atomic flag or std::call_once (the
+   * latter touches libstdc++ dynamic TLS). Once a permanent process teardown
+   * has quiesced workers, subsequent calls return immediately after waiting
+   * for that quiesce to finish; temporary worker-freeze scopes run a full
+   * quiesce whenever permanent teardown has not yet occurred. */
+  static std::mutex tauQuiesceMutex;
+  static bool permanentlyQuiesced = false;
+  std::lock_guard<std::mutex> qlck(tauQuiesceMutex);
+  if (permanentlyQuiesced) {
     return;
   }
+
+  /* Enforce Dekker ordering between tauTeardownState != 0 and worker
+   * in_timer_op increments BEFORE snapshotting TheCAPIThreadList(). Any
+   * worker that has not yet called getTauThreadFlag(tid) is then guaranteed
+   * to observe tauTeardownState != 0 on its post-guard check, while any
+   * worker already inside TauTimerOpGuard is guaranteed to be in snapshot. */
+  tau_quiesce_barrier();
+
   std::vector<Tau_thread_status_flags *> snapshot;
   {
     std::lock_guard<std::mutex> guard(CAPIVectorMutex);
     snapshot.assign(TheCAPIThreadList().begin(), TheCAPIThreadList().end());
   }
   if (snapshot.size() <= 1) {
+    if (permanent) {
+      permanentlyQuiesced = true;
+    }
     return;
   }
   const int self_tid = RtsLayer::tryThreadId();
-  /* Enforce Dekker ordering between tauIsDestroyed=true and worker
-   * in_timer_op increments without placing hardware barriers on the hot path. */
-  tau_quiesce_barrier();
   for (int attempt = 0; attempt < 500; ++attempt) {
     bool any_active = false;
     for (size_t i = 0; i < snapshot.size(); ++i) {
@@ -1470,13 +1520,18 @@ static void Tau_quiesce_worker_timer_ops(void)
     }
     if (!any_active) {
       /* Ensure prior relaxed stack writes from any worker that exited
-       * ~TauTimerOpGuard just before seeing tauIsDestroyed are visible. */
+       * ~TauTimerOpGuard just before seeing tauTeardownState != 0 are visible. */
       tau_quiesce_barrier();
-      return;
+      break;
     }
 #ifndef TAU_WINDOWS
     usleep(100);
+#else
+    Sleep(1);
 #endif
+  }
+  if (permanent) {
+    permanentlyQuiesced = true;
   }
 }
 
@@ -1495,9 +1550,9 @@ extern "C" void Tau_profile_exit_all_threads()
   // Gate off all non-teardown threads before unwinding stacks and dumping
   // profiles so unjoined runtime/worker threads cannot race with PAPI counter
   // reads, profiler stack unwinds, or metadata XML serialization.
-  tauInTeardownThread = true;
-  tauIsDestroyed.store(true, std::memory_order_seq_cst);
-  Tau_quiesce_worker_timer_ops();
+  ++tauInTeardownDepth;
+  tauTeardownState.fetch_or(TAU_TEARDOWN_DESTROYED, std::memory_order_seq_cst);
+  Tau_quiesce_worker_timer_ops(true);
   Tau_profile_exit_threads(0);
   Tau_shutdown();
 }
@@ -4296,9 +4351,9 @@ void Tau_destructor_trigger() {
 #endif
   // prevent any other threads from handling their own exit or mutating
   // timers/metadata while this teardown thread unwinds and writes profiles
-  tauInTeardownThread = true;
-  tauIsDestroyed.store(true, std::memory_order_seq_cst);
-  Tau_quiesce_worker_timer_ops();
+  ++tauInTeardownDepth;
+  tauTeardownState.fetch_or(TAU_TEARDOWN_DESTROYED, std::memory_order_seq_cst);
+  Tau_quiesce_worker_timer_ops(true);
 // First, make sure all thread timers have stopped
   Tau_profile_exit_all_threads();
 //#ifndef JAVA

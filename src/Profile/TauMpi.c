@@ -86,6 +86,8 @@ extern int Tau_msg_send_prolog();
 extern int Tau_msg_recv_prolog();
 extern void Tau_flush_gpu_activity();
 extern void Tau_profile_exit_most_threads();
+extern void Tau_begin_worker_quiesce(void);
+extern void Tau_end_worker_quiesce(void);
 #ifdef TAU_MPI_T_TRACK_GPU_MSGS
 #define TAU_MSG_SEND_PROLOG() Tau_msg_send_prolog()
 #define TAU_MSG_RECV_PROLOG() Tau_msg_recv_prolog()
@@ -1865,8 +1867,13 @@ int  MPI_Finalize(  )
      * snapshot writer. If you do it twice, you get double values for main... */
     //TauProfiler_updateAllIntermediateStatistics();
     Tau_flush_gpu_activity();
+    /* Quiesce non-zero worker/daemon threads across both unwind and merged
+     * buffer serialization so live threads cannot race with stack unwinds or
+     * re-create ".TAU application" via TAU_TRACK_IDLE_THREADS before merge. */
+    Tau_begin_worker_quiesce();
     Tau_profile_exit_most_threads();
     Tau_mergeProfiles_MPI();
+    Tau_end_worker_quiesce();
   }
 
 #ifdef TAU_MONITORING

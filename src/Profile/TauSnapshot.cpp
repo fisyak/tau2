@@ -460,18 +460,12 @@ int Tau_snapshot_writeUnifiedBuffer(int tid) {
       FunctionInfo *fi = funcDB[local_index];
       if (fi->GetCalls(tid) > 0) {
       
-      // get currently stored values
-			double *incltime, *excltime;
-			if (tid == 0)
-			{
-				incltime = fi->getDumpInclusiveValues(tid);
-				excltime = fi->getDumpExclusiveValues(tid);
-     	}
-			else
-			{
-				incltime = fi->GetInclTime(tid);
-				excltime = fi->GetExclTime(tid);
-			}
+      // Use the intermediate snapshot values computed by
+      // TauProfiler_updateIntermediateStatistics(tid) for all threads (not
+      // only tid == 0), matching Tau_snapshot_writeSnapshot() and TauCollate,
+      // so still-open timers on worker threads never report Incl=0 / Excl<0.
+      double *incltime = fi->getDumpInclusiveValues(tid);
+      double *excltime = fi->getDumpExclusiveValues(tid);
       Tau_util_output (out, "%d %ld %ld ", e, fi->GetCalls(tid), fi->GetSubrs(tid));
       for (c=0; c<Tau_Global_numCounters; c++) {
 	Tau_util_output (out, "%.16G %.16G ", excltime[c], incltime[c]);
