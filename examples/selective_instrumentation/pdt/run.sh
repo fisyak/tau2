@@ -2,6 +2,14 @@
 # Builds utils/tau_selective.cpp (the PDT-side implementation) into a driver and runs the common cases.
 here=$(cd "$(dirname "$0")" && pwd)
 utils=$here/../../../utils
+if [ -z "$PDT_CXX" ] && [ -f "$utils/include/Makefile" ]; then
+    _pdt_cxx=$(sed -n 's/^PDT_CXX[[:space:]]*=[[:space:]]*//p' "$utils/include/Makefile" | head -1 | awk '{print $1}')
+    [ -n "$_pdt_cxx" ] && command -v "$_pdt_cxx" >/dev/null 2>&1 && PDT_CXX=$_pdt_cxx
+fi
+if [ -z "$PDT_CXX" ] && [ -n "$PDTDIR" ] && [ -f "$PDTDIR/ductape/Makefile" ]; then
+    _pdt_cxx=$(sed -n 's/^PDT_GXX[[:space:]]*=[[:space:]]*//p' "$PDTDIR/ductape/Makefile" | head -1 | awk '{print $1}')
+    [ -n "$_pdt_cxx" ] && command -v "$_pdt_cxx" >/dev/null 2>&1 && PDT_CXX=$_pdt_cxx
+fi
 CXX=${PDT_CXX:-${CXX:-g++}}
 if [ -z "$PDTDIR" ]; then
     echo "FAIL: PDTDIR must be set for this test to work"

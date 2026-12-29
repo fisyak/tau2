@@ -9,7 +9,7 @@ work=${SI_WORKDIR:-$(mktemp -d)}
 RTTI_FLAG=""
 if [ "$($LLVM_CONFIG --has-rtti 2>/dev/null)" = "NO" ]; then RTTI_FLAG="-fno-rtti"; fi
 $LLVM_CXX -w -std=c++17 $RTTI_FLAG -DTAU_PROF_CXX -I$($LLVM_CONFIG --includedir) -D__STDC_CONSTANT_MACROS -D__STDC_LIMIT_MACROS \
-  "$here/driver.cpp" $($LLVM_CONFIG --ldflags --libs core support analysis) -o "$work/llvm_driver" || { echo "FAIL llvm: build"; exit 1; }
+  "$here/driver.cpp" $($LLVM_CONFIG --ldflags --libs core support analysis --system-libs) -o "$work/llvm_driver" || { echo "FAIL llvm: build"; exit 1; }
 status=0
 for sel in "$here"/../common/*.tau; do
   base=${sel%.tau}
