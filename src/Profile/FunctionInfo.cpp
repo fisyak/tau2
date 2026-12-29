@@ -486,7 +486,7 @@ void tauCreateFI(void **ptr, const char *name, const char *type,
 {
   /* This is the entry point into TAU from PDT-instrumented C++ codes, so
    * make sure that TAU is ready to go before doing anything else! */
-  static int do_this_once = Tau_init_initializeTAU();
+  Tau_init_initializeTAU();
   if (*ptr == 0) {
     // Protect TAU from itself
     TauInternalFunctionGuard protects_this_function;
@@ -515,7 +515,7 @@ void tauCreateFI(void **ptr, const char *name, const string& type,
 {
   /* This is the entry point into TAU from PDT-instrumented C++ codes, so
    * make sure that TAU is ready to go before doing anything else! */
-  static int do_this_once = Tau_init_initializeTAU();
+  Tau_init_initializeTAU();
   if (*ptr == 0) {
     // Protect TAU from itself
     TauInternalFunctionGuard protects_this_function;
@@ -570,7 +570,7 @@ void tauCreateFI(void **ptr, const string& name, const char *type,
 {
   /* This is the entry point into TAU from PDT-instrumented C++ codes, so
    * make sure that TAU is ready to go before doing anything else! */
-  static int do_this_once = Tau_init_initializeTAU();
+  Tau_init_initializeTAU();
   if (*ptr == 0) {
     // Protect TAU from itself
     TauInternalFunctionGuard protects_this_function;
@@ -598,7 +598,7 @@ void tauCreateFI(void **ptr, const string& name, const string& type, TauGroup_t 
 {
   /* This is the entry point into TAU from PDT-instrumented C++ codes, so
    * make sure that TAU is ready to go before doing anything else! */
-  static int do_this_once = Tau_init_initializeTAU();
+  Tau_init_initializeTAU();
   if (*ptr == 0) {
     // Protect TAU from itself
     TauInternalFunctionGuard protects_this_function;

@@ -3150,7 +3150,7 @@ extern "C" void Tau_profile_c_timer(void **ptr, const char *name, const char *ty
    * so we need to make sure that TAU is initialized.  Otherwise,
    * race conditions can happen when requesting locks (i.e. in OpenMP)
    */
-  static int do_this_once = Tau_init_initializeTAU();
+  Tau_init_initializeTAU();
   if (*ptr == 0) {
       TauInternalFunctionGuard protects_this_function;
       // remove garbage characters from the end of name
@@ -3711,7 +3711,7 @@ extern "C" void * Tau_get_profiler(const char *fname, const char *type, TauGroup
    * entering TAU for the first time, because Tau_get_function_info_internal (below) will
    * potentially construct a top level timer, which will recursively enter
    * this function. */
-  static int do_this_once = Tau_init_initializeTAU();
+  Tau_init_initializeTAU();
 
   DEBUGPROFMSG("Inside get_profiler group = " << group<<endl;);
   string name(fname);
@@ -3738,7 +3738,7 @@ extern "C" void *Tau_pure_search_for_function(const char *name, int create)
    * entering TAU for the first time, because Tau_get_function_info_internal (below) will
    * potentially construct a top level timer, which will recursively enter
    * this function. */
-  static int do_this_once = Tau_init_initializeTAU();
+  Tau_init_initializeTAU();
   string fname(name);
   FunctionInfo *fi = Tau_get_function_info_internal(fname, "", TAU_USER, "TAU_USER", create != 0);
   return (void *) fi;
@@ -3759,7 +3759,7 @@ void Tau_pure_start_task_string(const string name, int tid)
    * entering TAU for the first time, because Tau_get_function_info_internal (below) will
    * potentially construct a top level timer, which will recursively enter
    * this function. */
-  static int do_this_once = Tau_init_initializeTAU();
+  Tau_init_initializeTAU();
   FunctionInfo *fi = Tau_get_function_info_internal(name, "", TAU_UTILITY, "TAU_UTILITY"); //This is only used to initialize .TAU application, which should be in the TAU_UTILITY group, not TAU_DEFAULT. TODO? Make this group choice optional.
   Tau_start_timer(fi,0, tid);
 }
@@ -3772,7 +3772,7 @@ extern "C" void Tau_pure_start_task_group(const char * n, int tid, const char * 
    * entering TAU for the first time, because Tau_get_function_info_internal (below) will
    * potentially construct a top level timer, which will recursively enter
    * this function. */
-  static int do_this_once = Tau_init_initializeTAU();
+  Tau_init_initializeTAU();
   string name = n; // this is VERY bad if called from signalling! see above ^
   const char * gr_name = group ? group : "TAU_USER";
   TauGroup_t gr = RtsLayer::getProfileGroup(gr_name);
@@ -3788,7 +3788,7 @@ extern "C" void Tau_pure_start_task(const char * n, int tid)
 /* This adds an amount of time and a number of calls to a given timer on a given tid.
  * This is to support the GPTL wrapper for E3SM. */
 extern "C" void Tau_pure_increment_task(const char * n, double time, int calls, int tid) {
-    static int do_this_once = Tau_init_initializeTAU();
+    Tau_init_initializeTAU();
     string name = n; 
     FunctionInfo *fi = Tau_get_function_info_internal(name, "", TAU_USER, "TAU_USER");
     double timeToAdd[TAU_MAX_COUNTERS] = { 0 };
@@ -3810,7 +3810,7 @@ FunctionInfo* Tau_make_cupti_sample_timer(const char * filename, const char * fu
    * entering TAU for the first time, because Tau_get_function_info_internal (below) will
    * potentially construct a top level timer, which will recursively enter
    * this function. */
-  static int do_this_once = Tau_init_initializeTAU();
+  Tau_init_initializeTAU();
   stringstream ss;
   ss << function << " [{" << filename << "}{" << lineno << "}]";
 
@@ -3829,7 +3829,7 @@ extern FunctionInfo* Tau_make_openmp_timer(const char * n, const char * t)
    * entering TAU for the first time, because Tau_get_function_info_internal (below) will
    * potentially construct a top level timer, which will recursively enter
    * this function. */
-  static int do_this_once = Tau_init_initializeTAU();
+  Tau_init_initializeTAU();
   /* Could be a new thread, make sure we don't deadlock */
   static thread_local int do_this_once_too = RtsLayer::RegisterThread();
   string name; // this is VERY bad if called from signalling! see above ^
@@ -3861,7 +3861,7 @@ FunctionInfo * Tau_create_thread_state_if_necessary(const char *name)
    * entering TAU for the first time, because Tau_get_function_info_internal (below) will
    * potentially construct a top level timer, which will recursively enter
    * this function. */
-  static int do_this_once = Tau_init_initializeTAU();
+  Tau_init_initializeTAU();
   std::string fname = name;
   FunctionInfo *fi = Tau_get_function_info_internal(fname, "", TAU_USER, "TAU_OMP_STATE");
   return fi;
@@ -3875,7 +3875,7 @@ FunctionInfo * Tau_create_thread_state_if_necessary_string(string const & name)
    * entering TAU for the first time, because Tau_get_function_info_internal (below) will
    * potentially construct a top level timer, which will recursively enter
    * this function. */
-  static int do_this_once = Tau_init_initializeTAU();
+  Tau_init_initializeTAU();
   FunctionInfo *fi = Tau_get_function_info_internal(name, "", TAU_USER, "TAU_OMP_STATE", true, false, true);
   return fi;
 }
@@ -3897,7 +3897,7 @@ extern "C" void Tau_pure_stop_task(char const * n, int tid)
    * entering TAU for the first time, because Tau_get_function_info_internal (below) will
    * potentially construct a top level timer, which will recursively enter
    * this function. */
-  static int do_this_once = Tau_init_initializeTAU();
+  Tau_init_initializeTAU();
   string name = n;
   FunctionInfo *fi = Tau_get_function_info_internal(name, "", TAU_USER, "", false);
   if (fi == nullptr) {
@@ -3926,7 +3926,7 @@ extern "C" void Tau_static_phase_start(char const * name)
    * entering TAU for the first time, because Tau_get_function_info_internal (below) will
    * potentially construct a top level timer, which will recursively enter
    * this function. */
-  static int do_this_once = Tau_init_initializeTAU();
+  Tau_init_initializeTAU();
   string n = name;
 
   FunctionInfo *fi = Tau_get_function_info_internal(n, "", TAU_USER, "TAU_USER", true, true);
@@ -3939,7 +3939,7 @@ extern "C" void * Tau_get_function_info(const char *fname, const char *type, Tau
    * entering TAU for the first time, because Tau_get_function_info_internal (below) will
    * potentially construct a top level timer, which will recursively enter
    * this function. */
-  static int do_this_once = Tau_init_initializeTAU();
+  Tau_init_initializeTAU();
   string n = fname;
   FunctionInfo *fi = Tau_get_function_info_internal(n, type, group, gr_name);
   return (void *) fi;
@@ -3952,7 +3952,7 @@ extern "C" void Tau_static_phase_stop(char const * name)
    * entering TAU for the first time, because Tau_get_function_info_internal (below) will
    * potentially construct a top level timer, which will recursively enter
    * this function. */
-  static int do_this_once = Tau_init_initializeTAU();
+  Tau_init_initializeTAU();
   string n = name;
   FunctionInfo *fi = Tau_get_function_info_internal(n, "", TAU_USER, "", false);
   if (fi == nullptr) {
@@ -3995,7 +3995,7 @@ extern "C" void Tau_dynamic_start(char const * name, int isPhase)
    * entering TAU for the first time, because Tau_get_function_info_internal (below) will
    * potentially construct a top level timer, which will recursively enter
    * this function. */
-  static int do_this_once = Tau_init_initializeTAU();
+  Tau_init_initializeTAU();
 #ifndef TAU_PROFILEPHASE
   isPhase = 0;
 #endif
@@ -4017,7 +4017,7 @@ extern "C" void Tau_dynamic_stop(char const * name, int isPhase)
    * entering TAU for the first time, because Tau_get_function_info_internal (below) will
    * potentially construct a top level timer, which will recursively enter
    * this function. */
-  static int do_this_once = Tau_init_initializeTAU();
+  Tau_init_initializeTAU();
   int itcount = getIterationCount(name, RtsLayer::myThread(), true);
 
   char const * newName = Tau_append_iteration_to_name(itcount, name, strlen(name));

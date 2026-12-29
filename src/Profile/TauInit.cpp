@@ -27,6 +27,9 @@
 #include <stdio.h>
 #include <signal.h>
 #include <atomic>
+#include <mutex>
+#include <thread>
+#include <stdint.h>
 //#if !defined(TAU_WINDOWS) && !defined(TAU_ANDROID)
 //#include <ucontext.h>
 //#endif //TAU_WINDOWS
@@ -701,13 +704,53 @@ void Tau_rocm_initialize_v3(void);
 #endif
 
 
+static std::atomic<bool> tauInitDone{false};
+static std::atomic<uintptr_t> tauInitOwner{0};
+static std::mutex tauInitMutex;
+
+static inline uintptr_t tauInitSelfToken()
+{
+  return static_cast<uintptr_t>(std::hash<std::thread::id>{}(std::this_thread::get_id())) | 1UL;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+#define TAU_INIT_LIKELY(x) __builtin_expect(!!(x), 1)
+#else
+#define TAU_INIT_LIKELY(x) (x)
+#endif
+
 extern "C" int Tau_init_initializeTAU()
 {
+  // Fast path once initialization has completed (single acquire load, no lock).
+  if (TAU_INIT_LIKELY(tauInitDone.load(std::memory_order_acquire))) {
+    return 0;
+  }
 
-  //protect against reentrancy
-  if (initializing()) return 0;
+  // Same-thread re-entry during initialization returns immediately without
+  // deadlocking, while OTHER concurrently starting threads (e.g. OpenMP
+  // cold-start inside #pragma omp parallel) wait on tauInitMutex so they
+  // never observe partially initialized TauEnv / TauMetrics state.
+  const uintptr_t self_tok = tauInitSelfToken();
+  if (tauInitOwner.load(std::memory_order_acquire) == self_tok) {
+    return 0;
+  }
+
+  std::lock_guard<std::mutex> init_lck(tauInitMutex);
+  if (tauInitDone.load(std::memory_order_acquire)) {
+    return 0;
+  }
+
+  struct TauInitOwnerGuard {
+    explicit TauInitOwnerGuard(uintptr_t tok) {
+      tauInitOwner.store(tok, std::memory_order_release);
+    }
+    ~TauInitOwnerGuard() {
+      tauInitOwner.store(0, std::memory_order_release);
+      tau_inside_initialize() = false;
+    }
+  } owner_guard(self_tok);
+
   initializing() = 1;
-
   tau_inside_initialize() = true;
 
   //Initialize locks.
@@ -717,7 +760,10 @@ extern "C" int Tau_init_initializeTAU()
   TauInternalFunctionGuard protects_this_function;
 
   static bool initialized = false;
-  if (initialized) return 0;
+  if (initialized) {
+    tauInitDone.store(true, std::memory_order_release);
+    return 0;
+  }
   initialized = true;
 
   /* initialize the memory debugger */
@@ -738,6 +784,7 @@ extern "C" int Tau_init_initializeTAU()
   /* no more initialization necessary if using epilog/scalasca */
   Tau_init_epilog();
   initialized = true;
+  tauInitDone.store(true, std::memory_order_release);
   return 0;
 #endif
 
@@ -748,6 +795,7 @@ extern "C" int Tau_init_initializeTAU()
   initialized = true;
   tau_inside_initialize() = false;
   tau_initialized() = 1;
+  tauInitDone.store(true, std::memory_order_release);
   return 0;
 #endif
 
@@ -755,6 +803,7 @@ extern "C" int Tau_init_initializeTAU()
   /* no more initialization necessary if using vampirtrace */
   Tau_init_vampirTrace();
   initialized = true;
+  tauInitDone.store(true, std::memory_order_release);
   return 0;
 #endif
 
@@ -866,5 +915,6 @@ extern "C" int Tau_init_initializeTAU()
 
   initialized = true;
   tau_inside_initialize() = false;
+  tauInitDone.store(true, std::memory_order_release);
   return 0;
 }
