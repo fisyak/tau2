@@ -2223,6 +2223,65 @@ else {
 
 
 //////////////////////////////////////////////////////////////////////
+// C11 aligned_alloc wrapper
+//////////////////////////////////////////////////////////////////////
+extern "C"
+void * Tau_aligned_alloc(size_t alignment, size_t size, const char * filename, int lineno)
+{
+#ifdef HAVE_ALIGNED_ALLOC
+  void * ptr;
+
+  // Protect TAU from itself
+  TauInternalFunctionGuard protects_this_function;
+
+if(TauEnv_get_show_memory_functions()) {
+  char name[1024];
+  BuildTimerName(name, "void * aligned_alloc(size_t, size_t) C", filename, lineno);
+  TAU_PROFILE_TIMER(t, name, "", TAU_USER);
+  TAU_PROFILE_START(t);
+  if (AllocationShouldBeProtected(size)) {
+    if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+      errno = EINVAL;
+      ptr = NULL;
+    } else {
+      TauAllocation * alloc = new TauAllocation;
+      ptr = alloc->Allocate(size, alignment, 0, filename, lineno);
+      if (!ptr) {
+        delete alloc;
+      }
+    }
+  } else {
+    ptr = aligned_alloc(alignment, size);
+    Tau_track_memory_allocation(ptr, size, filename, lineno);
+  }
+  TAU_PROFILE_STOP(t);
+}
+else {
+  if (AllocationShouldBeProtected(size)) {
+    if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+      errno = EINVAL;
+      ptr = NULL;
+    } else {
+      TauAllocation * alloc = new TauAllocation;
+      ptr = alloc->Allocate(size, alignment, 0, filename, lineno);
+      if (!ptr) {
+        delete alloc;
+      }
+    }
+  } else {
+    ptr = aligned_alloc(alignment, size);
+    Tau_track_memory_allocation(ptr, size, filename, lineno);
+  }
+}
+  return ptr;
+#else
+  errno = ENOSYS;
+  return NULL;
+#endif
+}
+
+
+//////////////////////////////////////////////////////////////////////
 // TODO: Docs
 //////////////////////////////////////////////////////////////////////
 extern "C"

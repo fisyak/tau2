@@ -116,6 +116,13 @@ void * memalign(size_t alignment, size_t size)
 }
 #endif
 
+#ifdef HAVE_ALIGNED_ALLOC
+void * aligned_alloc(size_t alignment, size_t size)
+{
+  return aligned_alloc_wrapper(alignment, size);
+}
+#endif
+
 #ifdef HAVE_POSIX_MEMALIGN
 int posix_memalign(void **ptr, size_t alignment, size_t size)
 {
@@ -199,6 +206,15 @@ memalign_t get_system_memalign()
 {
 #ifdef HAVE_MEMALIGN
   return (memalign_t)get_optional_system_function_handle("memalign");
+#else
+  return NULL;
+#endif
+}
+
+aligned_alloc_t get_system_aligned_alloc()
+{
+#ifdef HAVE_ALIGNED_ALLOC
+  return (aligned_alloc_t)get_optional_system_function_handle("aligned_alloc");
 #else
   return NULL;
 #endif

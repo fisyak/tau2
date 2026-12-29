@@ -39,6 +39,9 @@ extern void __real_free(void * ptr);
 #ifdef HAVE_MEMALIGN
 extern void * __real_memalign(size_t alignment, size_t size);
 #endif
+#ifdef HAVE_ALIGNED_ALLOC
+extern void * __real_aligned_alloc(size_t alignment, size_t size);
+#endif
 #ifdef HAVE_POSIX_MEMALIGN
 extern int __real_posix_memalign(void **ptr, size_t alignment, size_t size);
 #endif
@@ -50,6 +53,9 @@ extern void * __real_pvalloc(size_t size);
 #endif
 #ifdef HAVE_PUTS
 extern int __real_puts(const char *s);
+#endif
+#ifdef __GLIBC__
+extern size_t __real_malloc_usable_size(void * ptr);
 #endif
 
 
@@ -85,6 +91,15 @@ memalign_t get_system_memalign()
 {
 #ifdef HAVE_MEMALIGN
   return __real_memalign;
+#else
+  return NULL;
+#endif
+}
+
+aligned_alloc_t get_system_aligned_alloc()
+{
+#ifdef HAVE_ALIGNED_ALLOC
+  return __real_aligned_alloc;
 #else
   return NULL;
 #endif
@@ -135,6 +150,15 @@ free_t get_system_free()
 #endif
 }
 
+malloc_usable_size_t get_system_malloc_usable_size()
+{
+#ifdef __GLIBC__
+  return __real_malloc_usable_size;
+#else
+  return NULL;
+#endif
+}
+
 void * __wrap_malloc(size_t size)
 {
   return malloc_wrapper(size);
@@ -155,6 +179,13 @@ void * __wrap_memalign(size_t alignment, size_t size)
   return memalign_wrapper(alignment, size);
 }
 
+#ifdef HAVE_ALIGNED_ALLOC
+void * __wrap_aligned_alloc(size_t alignment, size_t size)
+{
+  return aligned_alloc_wrapper(alignment, size);
+}
+#endif
+
 int __wrap_posix_memalign(void **ptr, size_t alignment, size_t size)
 {
   return posix_memalign_wrapper(ptr, alignment, size);
@@ -164,6 +195,18 @@ void * __wrap_realloc(void * ptr, size_t size)
 {
   return realloc_wrapper(ptr, size);
 }
+
+void * __wrap_reallocarray(void * ptr, size_t nmemb, size_t size)
+{
+  return reallocarray_wrapper(ptr, nmemb, size);
+}
+
+#ifdef __GLIBC__
+size_t __wrap_malloc_usable_size(void * ptr)
+{
+  return malloc_usable_size_wrapper(ptr);
+}
+#endif
 
 void * __wrap_valloc(size_t size)
 {

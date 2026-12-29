@@ -139,7 +139,8 @@
 
 // Which platforms have aligned_alloc?
 #ifndef HAVE_ALIGNED_ALLOC
-#if defined(_ISOC11_SOURCE)
+#if defined(_ISOC11_SOURCE) || \
+    (defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 16)))
 #define HAVE_ALIGNED_ALLOC 1
 #else
 #undef HAVE_ALIGNED_ALLOC
@@ -434,6 +435,7 @@ void * Tau_malloc(size_t, char const *, int);
 void * Tau_calloc(size_t, size_t, char const *, int);
 void   Tau_free(void *, char const *, int);
 void * Tau_memalign(size_t, size_t, char const *, int);
+void * Tau_aligned_alloc(size_t, size_t, char const *, int);
 int    Tau_posix_memalign(void **, size_t, size_t, char const *, int);
 void * Tau_realloc(void *, size_t, char const *, int);
 void * Tau_valloc(size_t, char const *, int);

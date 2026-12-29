@@ -90,12 +90,15 @@ calloc_t calloc_system;
 realloc_t realloc_system;
 free_t free_system;
 memalign_t memalign_system;
+aligned_alloc_t aligned_alloc_system;
 posix_memalign_t posix_memalign_system;
 valloc_t valloc_system;
 pvalloc_t pvalloc_system;
 puts_t puts_system;
-#if defined(TAU_MEMORY_WRAPPER_DYNAMIC) && defined(__GLIBC__)
+#if defined(__GLIBC__)
 static malloc_usable_size_t malloc_usable_size_system = NULL;
+#endif
+#if defined(TAU_MEMORY_WRAPPER_DYNAMIC) && defined(__GLIBC__)
 static cxa_atexit_t cxa_atexit_system = NULL;
 static on_exit_t on_exit_system = NULL;
 #if (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 18))
@@ -112,12 +115,15 @@ static void resolve_all_system_functions_locked(void)
   realloc_t _realloc = get_system_realloc();
   free_t _free = get_system_free();
   memalign_t _memalign = get_system_memalign();
+  aligned_alloc_t _aligned_alloc = get_system_aligned_alloc();
   posix_memalign_t _posix_memalign = get_system_posix_memalign();
   valloc_t _valloc = get_system_valloc();
   pvalloc_t _pvalloc = get_system_pvalloc();
   puts_t _puts = get_system_puts();
-#if defined(TAU_MEMORY_WRAPPER_DYNAMIC) && defined(__GLIBC__)
+#if defined(__GLIBC__)
   malloc_usable_size_t _malloc_usable_size = get_system_malloc_usable_size();
+#endif
+#if defined(TAU_MEMORY_WRAPPER_DYNAMIC) && defined(__GLIBC__)
   cxa_atexit_t _cxa_atexit = get_system_cxa_atexit();
   on_exit_t _on_exit = get_system_on_exit();
 #if (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 18))
@@ -130,12 +136,15 @@ static void resolve_all_system_functions_locked(void)
   TAU_MEMWRAP_STORE_REL(&realloc_system, _realloc);
   TAU_MEMWRAP_STORE_REL(&free_system, _free);
   TAU_MEMWRAP_STORE_REL(&memalign_system, _memalign);
+  TAU_MEMWRAP_STORE_REL(&aligned_alloc_system, _aligned_alloc);
   TAU_MEMWRAP_STORE_REL(&posix_memalign_system, _posix_memalign);
   TAU_MEMWRAP_STORE_REL(&valloc_system, _valloc);
   TAU_MEMWRAP_STORE_REL(&pvalloc_system, _pvalloc);
   TAU_MEMWRAP_STORE_REL(&puts_system, _puts);
-#if defined(TAU_MEMORY_WRAPPER_DYNAMIC) && defined(__GLIBC__)
+#if defined(__GLIBC__)
   TAU_MEMWRAP_STORE_REL(&malloc_usable_size_system, _malloc_usable_size);
+#endif
+#if defined(TAU_MEMORY_WRAPPER_DYNAMIC) && defined(__GLIBC__)
   TAU_MEMWRAP_STORE_REL(&cxa_atexit_system, _cxa_atexit);
   TAU_MEMWRAP_STORE_REL(&on_exit_system, _on_exit);
 #if (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 18))
@@ -693,7 +702,7 @@ void * reallocarray_wrapper(void * ptr, size_t nmemb, size_t size)
   return realloc_wrapper(ptr, nmemb * size);
 }
 
-#if defined(TAU_MEMORY_WRAPPER_DYNAMIC) && defined(__GLIBC__)
+#if defined(__GLIBC__)
 size_t malloc_usable_size_wrapper(void * ptr)
 {
   if (!ptr || is_bootstrap(ptr)) {
@@ -819,6 +828,48 @@ void * memalign_wrapper(size_t alignment, size_t size)
       ++tls->suppress_depth;
       TAU_MEMWRAP_SIGNAL_FENCE();
       res = Tau_memalign(alignment, size, TAU_MEMORY_UNKNOWN_FILE, TAU_MEMORY_UNKNOWN_LINE);
+      TAU_MEMWRAP_SIGNAL_FENCE();
+      --tls->suppress_depth;
+      return res;
+    }
+  }
+}
+
+/*********************************************************************
+ * aligned_alloc
+ ********************************************************************/
+
+void * aligned_alloc_wrapper(size_t alignment, size_t size)
+{
+  static int bootstrapped = 0;
+
+  if (!TAU_MEMWRAP_LOAD_ACQ(&bootstrapped)) {
+    resolve_all_system_functions();
+
+    if (!TAU_MEMWRAP_LOAD_ACQ(&aligned_alloc_system)) {
+      if (TAU_MEMWRAP_LOAD_ACQ(&system_fns_resolved)) {
+        errno = ENOSYS;
+        return NULL;
+      }
+      return bootstrap_alloc(alignment, size);
+    }
+
+    if (memory_wrapper_init()) {
+      return aligned_alloc_system(alignment, size);
+    }
+
+    TAU_MEMWRAP_STORE_REL(&bootstrapped, 1);
+  }
+
+  {
+    memory_wrapper_tls_t * tls = memory_wrapper_tls_state();
+    if (memory_wrapper_is_suppressed(tls)) {
+      return aligned_alloc_system(alignment, size);
+    } else {
+      void * res;
+      ++tls->suppress_depth;
+      TAU_MEMWRAP_SIGNAL_FENCE();
+      res = Tau_aligned_alloc(alignment, size, TAU_MEMORY_UNKNOWN_FILE, TAU_MEMORY_UNKNOWN_LINE);
       TAU_MEMWRAP_SIGNAL_FENCE();
       --tls->suppress_depth;
       return res;
