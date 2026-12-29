@@ -144,6 +144,28 @@ static bool isIfxCallsiteThunk(char const * funcname)
   return false;
 }
 
+static bool isNvtxRangeFunc(char const * funcname)
+{
+  // Header-only CUDA NVTX v3 (nvtxImplCore.h / nvtx3.hpp) range helpers
+  // start/stop TAU timers inside CUPTI callbacks. Compiler-instrumenting
+  // the wrapper itself causes an unavoidable LIFO timer-stack overlap
+  // (wrapper enter -> NVTX timer start -> wrapper exit, or wrapper enter ->
+  // NVTX timer stop). Match the exact NVTX range API prefixes (covering both
+  // public wrappers and their *_impl_init_v3 helpers) and the nvtx3:: C++
+  // namespace without over-excluding unrelated user functions.
+  return (strncmp(funcname, "nvtxRangePush", 13) == 0)
+      || (strncmp(funcname, "nvtxRangePop", 12) == 0)
+      || (strncmp(funcname, "nvtxRangeStart", 14) == 0)
+      || (strncmp(funcname, "nvtxRangeEnd", 12) == 0)
+      || (strncmp(funcname, "nvtxDomainRangePush", 19) == 0)
+      || (strncmp(funcname, "nvtxDomainRangePop", 18) == 0)
+      || (strncmp(funcname, "nvtxDomainRangeStart", 20) == 0)
+      || (strncmp(funcname, "nvtxDomainRangeEnd", 18) == 0)
+      || (strncmp(funcname, "_ZN5nvtx3", 9) == 0)
+      || (strncmp(funcname, "_ZNK5nvtx3", 10) == 0)
+      || (strncmp(funcname, "nvtx3::", 7) == 0);
+}
+
 bool isExcluded(char const * funcname)
 {
   return funcname && (
@@ -151,6 +173,8 @@ bool isExcluded(char const * funcname)
       (strcmp(funcname, "__sti__$E") == 0)
       // Intel ifx compiler-generated call-site forwarding thunks
       || isIfxCallsiteThunk(funcname)
+      // Header-only CUDA NVTX v3 range push/pop wrappers (start/stop TAU timers)
+      || isNvtxRangeFunc(funcname)
       // Tau Profile wrappers
       || strstr(funcname, "Tau_Profile_Wrapper"));
 }
