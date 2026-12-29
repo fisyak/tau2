@@ -88,14 +88,22 @@ TAU_DYLD_INTERPOSE(tau_interposed_pthread_exit, pthread_exit)
 /* LD_PRELOAD wrapper functions */
 /********************************/
 
-#define RESET_DLERROR() dlerror()
-#define CHECK_DLERROR() { \
-  char const * err = dlerror(); \
-  if (err) { \
-    printf("Error getting %s handle: %s\n", name, err); \
-    fflush(stdout); \
-    exit(1); \
-  } \
+#if defined(__GNUC__) || defined(__clang__)
+#define TAU_PTHREAD_LOAD_ACQ(p)     __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define TAU_PTHREAD_STORE_REL(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#else
+#define TAU_PTHREAD_LOAD_ACQ(p)     (*(p))
+#define TAU_PTHREAD_STORE_REL(p, v) (*(p) = (v))
+#endif
+
+static
+void * try_resolve_system_function(char const * name, void * caller)
+{
+  void * handle = dlsym(RTLD_NEXT, name);
+  if (handle && handle != caller) {
+    return handle;
+  }
+  return NULL;
 }
 
 static
@@ -104,76 +112,134 @@ void * get_system_function_handle(char const * name, void * caller)
   char const * err;
   void * handle;
 
-  // Reset error pointer
-  RESET_DLERROR();
-
-  // Attempt to get the function handle
+  /* Fast path: avoid calling dlerror() on success so we do not clobber a
+   * caller's pending dlerror() state. */
   handle = dlsym(RTLD_NEXT, name);
-
-  // Detect errors
-  CHECK_DLERROR();
-
-  // Prevent recursion if more than one wrapping approach has been loaded.
-  // This happens because we support wrapping pthreads three ways at once:
-  // #defines in Profiler.h, -Wl,-wrap on the link line, and LD_PRELOAD.
-  if (handle == caller) {
-    RESET_DLERROR();
-    void * syms = dlopen(NULL, RTLD_NOW);
-    CHECK_DLERROR();
-    do {
-      RESET_DLERROR();
-      handle = dlsym(syms, name);
-      CHECK_DLERROR();
-    } while (handle == caller);
+  if (handle && handle != caller) {
+    return handle;
   }
 
-  return handle;
+  /* Prevent recursion if more than one wrapping approach has been loaded
+   * (#defines in Profiler.h, -Wl,-wrap on the link line, and LD_PRELOAD). */
+  if (handle == caller) {
+    void * syms;
+    dlerror();
+    syms = dlopen(NULL, RTLD_NOW);
+    if ((err = dlerror())) {
+      printf("Error getting %s handle: %s\n", name, err);
+      fflush(stdout);
+      exit(1);
+    }
+    dlerror();
+    handle = dlsym(syms, name);
+    if ((err = dlerror())) {
+      printf("Error getting %s handle: %s\n", name, err);
+      fflush(stdout);
+      exit(1);
+    }
+    if (handle == caller) {
+      printf("Error getting %s handle: resolved recursively to wrapper\n", name);
+      fflush(stdout);
+      exit(1);
+    }
+    return handle;
+  }
+
+  err = dlerror();
+  printf("Error getting %s handle: %s\n", name, err ? err : "symbol not found");
+  fflush(stdout);
+  exit(1);
 }
+
+#ifndef TAU_SUPPRESS_PTHREAD_CREATE_WRAPPER
+static pthread_create_p _real_pthread_create = NULL;
+#endif
+static pthread_join_p _real_pthread_join = NULL;
+static pthread_exit_p _real_pthread_exit = NULL;
+#ifdef TAU_PTHREAD_BARRIER_AVAILABLE
+static pthread_barrier_wait_p _real_pthread_barrier_wait = NULL;
+#endif
 
 #ifndef TAU_SUPPRESS_PTHREAD_CREATE_WRAPPER
 int pthread_create(pthread_t* thread, const pthread_attr_t* attr,
     start_routine_p start_routine, void* arg)
 {
-  static pthread_create_p _pthread_create = NULL;
-  if (!_pthread_create) {
-    _pthread_create = (pthread_create_p)get_system_function_handle(
+  pthread_create_p fn = TAU_PTHREAD_LOAD_ACQ(&_real_pthread_create);
+  if (!fn) {
+    fn = (pthread_create_p)get_system_function_handle(
         "pthread_create", (void*)pthread_create);
+    TAU_PTHREAD_STORE_REL(&_real_pthread_create, fn);
   }
-  return tau_pthread_create_wrapper(_pthread_create, thread, attr, start_routine, arg);
+  return tau_pthread_create_wrapper(fn, thread, attr, start_routine, arg);
 }
 #endif /* TAU_SUPPRESS_PTHREAD_CREATE_WRAPPER */
 
 int pthread_join(pthread_t thread, void ** retval)
 {
-  static pthread_join_p _pthread_join = NULL;
-  if (!_pthread_join) {
-    _pthread_join = (pthread_join_p)get_system_function_handle(
+  pthread_join_p fn = TAU_PTHREAD_LOAD_ACQ(&_real_pthread_join);
+  if (!fn) {
+    fn = (pthread_join_p)get_system_function_handle(
         "pthread_join", (void*)pthread_join);
+    TAU_PTHREAD_STORE_REL(&_real_pthread_join, fn);
   }
-  return tau_pthread_join_wrapper(_pthread_join, thread, retval);
+  return tau_pthread_join_wrapper(fn, thread, retval);
 }
 
 void pthread_exit(void * value_ptr)
 {
-  static pthread_exit_p _pthread_exit = NULL;
-  if (!_pthread_exit) {
-    _pthread_exit = (pthread_exit_p)get_system_function_handle(
+  pthread_exit_p fn = TAU_PTHREAD_LOAD_ACQ(&_real_pthread_exit);
+  if (!fn) {
+    fn = (pthread_exit_p)get_system_function_handle(
         "pthread_exit", (void*)pthread_exit);
+    TAU_PTHREAD_STORE_REL(&_real_pthread_exit, fn);
   }
-  tau_pthread_exit_wrapper(_pthread_exit, value_ptr);
+  tau_pthread_exit_wrapper(fn, value_ptr);
 }
 
 #ifdef TAU_PTHREAD_BARRIER_AVAILABLE
 int pthread_barrier_wait(pthread_barrier_t * barrier)
 {
-  static pthread_barrier_wait_p _pthread_barrier_wait = NULL;
-  if (!_pthread_barrier_wait) {
-    _pthread_barrier_wait = (pthread_barrier_wait_p)get_system_function_handle(
+  pthread_barrier_wait_p fn = TAU_PTHREAD_LOAD_ACQ(&_real_pthread_barrier_wait);
+  if (!fn) {
+    fn = (pthread_barrier_wait_p)get_system_function_handle(
         "pthread_barrier_wait", (void*)pthread_barrier_wait);
+    TAU_PTHREAD_STORE_REL(&_real_pthread_barrier_wait, fn);
   }
-  return tau_pthread_barrier_wait_wrapper(_pthread_barrier_wait, barrier);
+  return tau_pthread_barrier_wait_wrapper(fn, barrier);
 }
 #endif /* TAU_PTHREAD_BARRIER_AVAILABLE */
+
+#if defined(__GNUC__) || defined(__clang__)
+/* Eagerly pre-resolve available pthread handles at library load time so
+ * runtime calls avoid lazy dlsym() and concurrent first-call resolution.
+ * Non-fatal: binaries that do not link libpthread (on glibc < 2.34) or
+ * dlopen() it later fall back safely to on-demand resolution. */
+__attribute__((constructor))
+static void tau_pthread_wrap_init(void)
+{
+  void * fn;
+#ifndef TAU_SUPPRESS_PTHREAD_CREATE_WRAPPER
+  if (!TAU_PTHREAD_LOAD_ACQ(&_real_pthread_create)) {
+    fn = try_resolve_system_function("pthread_create", (void*)pthread_create);
+    if (fn) TAU_PTHREAD_STORE_REL(&_real_pthread_create, (pthread_create_p)fn);
+  }
+#endif
+  if (!TAU_PTHREAD_LOAD_ACQ(&_real_pthread_join)) {
+    fn = try_resolve_system_function("pthread_join", (void*)pthread_join);
+    if (fn) TAU_PTHREAD_STORE_REL(&_real_pthread_join, (pthread_join_p)fn);
+  }
+  if (!TAU_PTHREAD_LOAD_ACQ(&_real_pthread_exit)) {
+    fn = try_resolve_system_function("pthread_exit", (void*)pthread_exit);
+    if (fn) TAU_PTHREAD_STORE_REL(&_real_pthread_exit, (pthread_exit_p)fn);
+  }
+#ifdef TAU_PTHREAD_BARRIER_AVAILABLE
+  if (!TAU_PTHREAD_LOAD_ACQ(&_real_pthread_barrier_wait)) {
+    fn = try_resolve_system_function("pthread_barrier_wait", (void*)pthread_barrier_wait);
+    if (fn) TAU_PTHREAD_STORE_REL(&_real_pthread_barrier_wait, (pthread_barrier_wait_p)fn);
+  }
+#endif
+}
+#endif
 
 #else // Wrap via the the link line.
 

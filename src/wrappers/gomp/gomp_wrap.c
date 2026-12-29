@@ -15,14 +15,21 @@
 
 #include <dlfcn.h>
 
-#define RESET_DLERROR() dlerror()
-#define CHECK_DLERROR() { \
-    char const * err = dlerror(); \
-    if (err) { \
-        printf("Error getting %s handle: %s\n", name, err); \
-        fflush(stdout); \
-        exit(1); \
-    } \
+#if defined(__GNUC__) || defined(__clang__)
+#define TAU_GOMP_LOAD_ACQ(p)     __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define TAU_GOMP_STORE_REL(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#else
+#define TAU_GOMP_LOAD_ACQ(p)     (*(p))
+#define TAU_GOMP_STORE_REL(p, v) (*(p) = (v))
+#endif
+
+static void * try_resolve_system_function(char const * name, void * caller)
+{
+    void * handle = dlsym(RTLD_NEXT, name);
+    if (handle && handle != caller) {
+        return handle;
+    }
+    return NULL;
 }
 
 /* so that OpenMP and PTHREAD can both be defined, don't wrap this one
@@ -32,29 +39,53 @@ static void * get_system_function_handle(char const * name, void * caller)
     char const * err;
     void * handle;
 
-    // Reset error pointer
-    RESET_DLERROR();
-
-    // Attempt to get the function handle
+    /* Fast path: avoid calling dlerror() on success so we do not clobber a
+     * caller's pending dlerror() state. */
     handle = dlsym(RTLD_NEXT, name);
-
-    // Detect errors
-    CHECK_DLERROR();
+    if (handle && handle != caller) {
+        return handle;
+    }
 
     // Prevent recursion if more than one wrapping approach has been loaded.
     // This happens because we support wrapping pthreads three ways at once:
     // #defines in Profiler.h, -Wl,-wrap on the link line, and LD_PRELOAD.
     if (handle == caller) {
-        RESET_DLERROR();
-        void * syms = dlopen(NULL, RTLD_NOW);
-        CHECK_DLERROR();
-        do {
-            RESET_DLERROR();
-            handle = dlsym(syms, name);
-            CHECK_DLERROR();
-        } while (handle == caller);
+        void * syms;
+        dlerror();
+        syms = dlopen(NULL, RTLD_NOW);
+        if ((err = dlerror())) {
+            printf("Error getting %s handle: %s\n", name, err);
+            fflush(stdout);
+            exit(1);
+        }
+        dlerror();
+        handle = dlsym(syms, name);
+        if ((err = dlerror())) {
+            printf("Error getting %s handle: %s\n", name, err);
+            fflush(stdout);
+            exit(1);
+        }
+        if (handle == caller) {
+            printf("Error getting %s handle: resolved recursively to wrapper\n", name);
+            fflush(stdout);
+            exit(1);
+        }
+        return handle;
     }
 
+    err = dlerror();
+    printf("Error getting %s handle: %s\n", name, err ? err : "symbol not found");
+    fflush(stdout);
+    exit(1);
+}
+
+static inline void * tau_gomp_resolve_slot(void ** slot, char const * name, void * caller)
+{
+    void * handle = TAU_GOMP_LOAD_ACQ(slot);
+    if (!handle) {
+        handle = get_system_function_handle(name, caller);
+        TAU_GOMP_STORE_REL(slot, handle);
+    }
     return handle;
 }
 
@@ -62,29 +93,39 @@ static void * get_system_function_handle(char const * name, void * caller)
   pthread_create
  **********************************************************/
 
+static void * _real_pthread_create_slot = NULL;
+
 // this is here to capture when threads are spawned by GOMP.
 // That is in case we are sampling only, and not capturing
 // ORA events. This way, we can initialize sampling on all threads.
 int pthread_create(pthread_t* thread, const pthread_attr_t* attr,
     start_routine_p start_routine, void* arg)
 {
-  static pthread_create_p pthread_create_h = NULL;
-  if (pthread_create_h == NULL) {
-    pthread_create_h = (pthread_create_p)get_system_function_handle(
-        "pthread_create", (void*)pthread_create);
-  }
+  pthread_create_p pthread_create_h = (pthread_create_p)tau_gomp_resolve_slot(
+      &_real_pthread_create_slot, "pthread_create", (void*)pthread_create);
   return tau_gomp_pthread_create_wrapper(pthread_create_h, thread, attr, start_routine, arg);
 }
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((constructor))
+static void tau_gomp_wrap_init(void)
+{
+    if (!TAU_GOMP_LOAD_ACQ(&_real_pthread_create_slot)) {
+        void * fn = try_resolve_system_function("pthread_create", (void*)pthread_create);
+        if (fn) {
+            TAU_GOMP_STORE_REL(&_real_pthread_create_slot, fn);
+        }
+    }
+}
+#endif
 
 /**********************************************************
   omp_set_lock
  **********************************************************/
 
 void omp_set_lock(omp_lock_t *lock)  {
-    static omp_set_lock_p omp_set_lock_h = NULL;
-    if (omp_set_lock_h == NULL) {
-        omp_set_lock_h = (omp_set_lock_p)get_system_function_handle("omp_set_lock",(void*)omp_set_lock);
-    }
+    static void * omp_set_lock_slot = NULL;
+    omp_set_lock_p omp_set_lock_h = (omp_set_lock_p)tau_gomp_resolve_slot(&omp_set_lock_slot, "omp_set_lock", (void*)omp_set_lock);
     tau_omp_set_lock(omp_set_lock_h, lock);
 }
 
@@ -93,10 +134,8 @@ void omp_set_lock(omp_lock_t *lock)  {
  **********************************************************/
 
 void omp_set_nest_lock(omp_nest_lock_t *nest_lock) {
-    static omp_set_nest_lock_p omp_set_nest_lock_h = NULL;
-    if (omp_set_nest_lock_h == NULL) {
-        omp_set_nest_lock_h = (omp_set_nest_lock_p)get_system_function_handle("omp_set_nest_lock",(void*)omp_set_nest_lock);
-    }
+    static void * omp_set_nest_lock_slot = NULL;
+    omp_set_nest_lock_p omp_set_nest_lock_h = (omp_set_nest_lock_p)tau_gomp_resolve_slot(&omp_set_nest_lock_slot, "omp_set_nest_lock", (void*)omp_set_nest_lock);
     tau_omp_set_nest_lock(omp_set_nest_lock_h, nest_lock);
 }
 
@@ -106,10 +145,8 @@ void omp_set_nest_lock(omp_nest_lock_t *nest_lock) {
 
 void  GOMP_barrier()  {
     Tau_global_incr_insideTAU();
-    static GOMP_barrier_p GOMP_barrier_h = NULL;
-    if (GOMP_barrier_h == NULL) {
-        GOMP_barrier_h = (GOMP_barrier_p)get_system_function_handle("GOMP_barrier",(void*)GOMP_barrier);
-    }
+    static void * GOMP_barrier_slot = NULL;
+    GOMP_barrier_p GOMP_barrier_h = (GOMP_barrier_p)tau_gomp_resolve_slot(&GOMP_barrier_slot, "GOMP_barrier", (void*)GOMP_barrier);
     tau_GOMP_barrier(GOMP_barrier_h);
     Tau_global_decr_insideTAU();
 }
@@ -120,10 +157,8 @@ void  GOMP_barrier()  {
 
 void  GOMP_critical_start()  {
     Tau_global_incr_insideTAU();
-    static GOMP_critical_start_p GOMP_critical_start_h = NULL;
-    if (GOMP_critical_start_h == NULL) {
-        GOMP_critical_start_h = (GOMP_critical_start_p)get_system_function_handle("GOMP_critical_start",(void*)GOMP_critical_start);
-    }
+    static void * GOMP_critical_start_slot = NULL;
+    GOMP_critical_start_p GOMP_critical_start_h = (GOMP_critical_start_p)tau_gomp_resolve_slot(&GOMP_critical_start_slot, "GOMP_critical_start", (void*)GOMP_critical_start);
     tau_GOMP_critical_start(GOMP_critical_start_h);
     Tau_global_decr_insideTAU();
 }
@@ -135,10 +170,8 @@ void  GOMP_critical_start()  {
 
 void  GOMP_critical_end()  {
     Tau_global_incr_insideTAU();
-    static GOMP_critical_end_p GOMP_critical_end_h = NULL;
-    if (GOMP_critical_end_h == NULL) {
-        GOMP_critical_end_h = (GOMP_critical_end_p)get_system_function_handle("GOMP_critical_end",(void*)GOMP_critical_end);
-    }
+    static void * GOMP_critical_end_slot = NULL;
+    GOMP_critical_end_p GOMP_critical_end_h = (GOMP_critical_end_p)tau_gomp_resolve_slot(&GOMP_critical_end_slot, "GOMP_critical_end", (void*)GOMP_critical_end);
     tau_GOMP_critical_end(GOMP_critical_end_h);
     Tau_global_decr_insideTAU();
 }
@@ -150,10 +183,8 @@ void  GOMP_critical_end()  {
 
 void  GOMP_critical_name_start(void ** a1)  {
     Tau_global_incr_insideTAU();
-    static GOMP_critical_name_start_p GOMP_critical_name_start_h = NULL;
-    if (GOMP_critical_name_start_h == NULL) {
-        GOMP_critical_name_start_h = (GOMP_critical_name_start_p)get_system_function_handle("GOMP_critical_name_start",(void*)GOMP_critical_name_start);
-    }
+    static void * GOMP_critical_name_start_slot = NULL;
+    GOMP_critical_name_start_p GOMP_critical_name_start_h = (GOMP_critical_name_start_p)tau_gomp_resolve_slot(&GOMP_critical_name_start_slot, "GOMP_critical_name_start", (void*)GOMP_critical_name_start);
     tau_GOMP_critical_name_start(GOMP_critical_name_start_h, a1);
     Tau_global_decr_insideTAU();
 }
@@ -165,10 +196,8 @@ void  GOMP_critical_name_start(void ** a1)  {
 
 void  GOMP_critical_name_end(void ** a1)  {
     Tau_global_incr_insideTAU();
-    static GOMP_critical_name_end_p GOMP_critical_name_end_h = NULL;
-    if (GOMP_critical_name_end_h == NULL) {
-        GOMP_critical_name_end_h = (GOMP_critical_name_end_p)get_system_function_handle("GOMP_critical_name_end",(void*)GOMP_critical_name_end);
-    }
+    static void * GOMP_critical_name_end_slot = NULL;
+    GOMP_critical_name_end_p GOMP_critical_name_end_h = (GOMP_critical_name_end_p)tau_gomp_resolve_slot(&GOMP_critical_name_end_slot, "GOMP_critical_name_end", (void*)GOMP_critical_name_end);
     tau_GOMP_critical_name_end(GOMP_critical_name_end_h, a1);
     Tau_global_decr_insideTAU();
 }
@@ -180,10 +209,8 @@ void  GOMP_critical_name_end(void ** a1)  {
 
 void  GOMP_atomic_start()  {
     Tau_global_incr_insideTAU();
-    static GOMP_atomic_start_p GOMP_atomic_start_h;
-    if (GOMP_atomic_start_h == NULL) {
-        GOMP_atomic_start_h = (GOMP_atomic_start_p)get_system_function_handle("GOMP_atomic_start",(void*)GOMP_atomic_start);
-    }
+    static void * GOMP_atomic_start_slot = NULL;
+    GOMP_atomic_start_p GOMP_atomic_start_h = (GOMP_atomic_start_p)tau_gomp_resolve_slot(&GOMP_atomic_start_slot, "GOMP_atomic_start", (void*)GOMP_atomic_start);
     tau_GOMP_atomic_start(GOMP_atomic_start_h);
     Tau_global_decr_insideTAU();
 }
@@ -195,10 +222,8 @@ void  GOMP_atomic_start()  {
 
 void  GOMP_atomic_end()  {
     Tau_global_incr_insideTAU();
-    static GOMP_atomic_end_p GOMP_atomic_end_h = NULL;
-    if (GOMP_atomic_end_h == NULL) {
-        GOMP_atomic_end_h = (GOMP_atomic_end_p)get_system_function_handle("GOMP_atomic_end",(void*)GOMP_atomic_end);
-    }
+    static void * GOMP_atomic_end_slot = NULL;
+    GOMP_atomic_end_p GOMP_atomic_end_h = (GOMP_atomic_end_p)tau_gomp_resolve_slot(&GOMP_atomic_end_slot, "GOMP_atomic_end", (void*)GOMP_atomic_end);
     tau_GOMP_atomic_end(GOMP_atomic_end_h);
     Tau_global_decr_insideTAU();
 }
@@ -211,10 +236,8 @@ void  GOMP_atomic_end()  {
 
 bool  GOMP_loop_static_start(long a1, long a2, long a3, long a4, long * a5, long * a6)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_static_start_p GOMP_loop_static_start_h = NULL;
-    if (GOMP_loop_static_start_h == NULL) {
-        GOMP_loop_static_start_h = (GOMP_loop_static_start_p)get_system_function_handle("GOMP_loop_static_start",(void*)GOMP_loop_static_start);
-    }
+    static void * GOMP_loop_static_start_slot = NULL;
+    GOMP_loop_static_start_p GOMP_loop_static_start_h = (GOMP_loop_static_start_p)tau_gomp_resolve_slot(&GOMP_loop_static_start_slot, "GOMP_loop_static_start", (void*)GOMP_loop_static_start);
     bool retval = tau_GOMP_loop_static_start(GOMP_loop_static_start_h, a1,  a2,  a3,  a4,  a5,  a6);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -227,10 +250,8 @@ bool  GOMP_loop_static_start(long a1, long a2, long a3, long a4, long * a5, long
 
 bool  GOMP_loop_dynamic_start(long a1, long a2, long a3, long a4, long * a5, long * a6)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_dynamic_start_p GOMP_loop_dynamic_start_h = NULL;
-    if (GOMP_loop_dynamic_start_h == NULL) {
-        GOMP_loop_dynamic_start_h = (GOMP_loop_dynamic_start_p)get_system_function_handle("GOMP_loop_dynamic_start",(void*)GOMP_loop_dynamic_start);
-    }
+    static void * GOMP_loop_dynamic_start_slot = NULL;
+    GOMP_loop_dynamic_start_p GOMP_loop_dynamic_start_h = (GOMP_loop_dynamic_start_p)tau_gomp_resolve_slot(&GOMP_loop_dynamic_start_slot, "GOMP_loop_dynamic_start", (void*)GOMP_loop_dynamic_start);
     bool retval = tau_GOMP_loop_dynamic_start(GOMP_loop_dynamic_start_h, a1,  a2,  a3,  a4,  a5,  a6);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -243,10 +264,8 @@ bool  GOMP_loop_dynamic_start(long a1, long a2, long a3, long a4, long * a5, lon
 
 bool  GOMP_loop_guided_start(long a1, long a2, long a3, long a4, long * a5, long * a6)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_guided_start_p GOMP_loop_guided_start_h = NULL;
-    if (GOMP_loop_guided_start_h == NULL) {
-        GOMP_loop_guided_start_h = (GOMP_loop_guided_start_p)get_system_function_handle("GOMP_loop_guided_start",(void*)GOMP_loop_guided_start);
-    }
+    static void * GOMP_loop_guided_start_slot = NULL;
+    GOMP_loop_guided_start_p GOMP_loop_guided_start_h = (GOMP_loop_guided_start_p)tau_gomp_resolve_slot(&GOMP_loop_guided_start_slot, "GOMP_loop_guided_start", (void*)GOMP_loop_guided_start);
     bool retval = tau_GOMP_loop_guided_start(GOMP_loop_guided_start_h, a1,  a2,  a3,  a4,  a5,  a6);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -259,10 +278,8 @@ bool  GOMP_loop_guided_start(long a1, long a2, long a3, long a4, long * a5, long
 
 bool  GOMP_loop_runtime_start(long a1, long a2, long a3, long * a4, long * a5)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_runtime_start_p GOMP_loop_runtime_start_h = NULL;
-    if (GOMP_loop_runtime_start_h == NULL) {
-        GOMP_loop_runtime_start_h = (GOMP_loop_runtime_start_p)get_system_function_handle("GOMP_loop_runtime_start",(void*)GOMP_loop_runtime_start);
-    }
+    static void * GOMP_loop_runtime_start_slot = NULL;
+    GOMP_loop_runtime_start_p GOMP_loop_runtime_start_h = (GOMP_loop_runtime_start_p)tau_gomp_resolve_slot(&GOMP_loop_runtime_start_slot, "GOMP_loop_runtime_start", (void*)GOMP_loop_runtime_start);
     bool retval = tau_GOMP_loop_runtime_start(GOMP_loop_runtime_start_h, a1,  a2,  a3,  a4,  a5);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -276,10 +293,8 @@ bool  GOMP_loop_runtime_start(long a1, long a2, long a3, long * a4, long * a5)  
 
 bool  GOMP_loop_ordered_static_start(long a1, long a2, long a3, long a4, long * a5, long * a6)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_ordered_static_start_p GOMP_loop_ordered_static_start_h = NULL;
-    if (GOMP_loop_ordered_static_start_h == NULL) {
-        GOMP_loop_ordered_static_start_h = (GOMP_loop_ordered_static_start_p)get_system_function_handle("GOMP_loop_ordered_static_start",(void*)GOMP_loop_ordered_static_start);
-    }
+    static void * GOMP_loop_ordered_static_start_slot = NULL;
+    GOMP_loop_ordered_static_start_p GOMP_loop_ordered_static_start_h = (GOMP_loop_ordered_static_start_p)tau_gomp_resolve_slot(&GOMP_loop_ordered_static_start_slot, "GOMP_loop_ordered_static_start", (void*)GOMP_loop_ordered_static_start);
     bool retval = tau_GOMP_loop_ordered_static_start(GOMP_loop_ordered_static_start_h, a1,  a2,  a3,  a4,  a5,  a6);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -292,10 +307,8 @@ bool  GOMP_loop_ordered_static_start(long a1, long a2, long a3, long a4, long * 
 
 bool  GOMP_loop_ordered_dynamic_start(long a1, long a2, long a3, long a4, long * a5, long * a6)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_ordered_dynamic_start_p GOMP_loop_ordered_dynamic_start_h = NULL;
-    if (GOMP_loop_ordered_dynamic_start_h == NULL) {
-        GOMP_loop_ordered_dynamic_start_h = (GOMP_loop_ordered_dynamic_start_p)get_system_function_handle("GOMP_loop_ordered_dynamic_start",(void*)GOMP_loop_ordered_dynamic_start);
-    }
+    static void * GOMP_loop_ordered_dynamic_start_slot = NULL;
+    GOMP_loop_ordered_dynamic_start_p GOMP_loop_ordered_dynamic_start_h = (GOMP_loop_ordered_dynamic_start_p)tau_gomp_resolve_slot(&GOMP_loop_ordered_dynamic_start_slot, "GOMP_loop_ordered_dynamic_start", (void*)GOMP_loop_ordered_dynamic_start);
     bool retval = tau_GOMP_loop_ordered_dynamic_start(GOMP_loop_ordered_dynamic_start_h, a1,  a2,  a3,  a4,  a5,  a6);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -308,10 +321,8 @@ bool  GOMP_loop_ordered_dynamic_start(long a1, long a2, long a3, long a4, long *
 
 bool  GOMP_loop_ordered_guided_start(long a1, long a2, long a3, long a4, long * a5, long * a6)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_ordered_guided_start_p GOMP_loop_ordered_guided_start_h = NULL;
-    if (GOMP_loop_ordered_guided_start_h == NULL) {
-        GOMP_loop_ordered_guided_start_h = (GOMP_loop_ordered_guided_start_p)get_system_function_handle("GOMP_loop_ordered_guided_start",(void*)GOMP_loop_ordered_guided_start);
-    }
+    static void * GOMP_loop_ordered_guided_start_slot = NULL;
+    GOMP_loop_ordered_guided_start_p GOMP_loop_ordered_guided_start_h = (GOMP_loop_ordered_guided_start_p)tau_gomp_resolve_slot(&GOMP_loop_ordered_guided_start_slot, "GOMP_loop_ordered_guided_start", (void*)GOMP_loop_ordered_guided_start);
     bool retval = tau_GOMP_loop_ordered_guided_start(GOMP_loop_ordered_guided_start_h, a1,  a2,  a3,  a4,  a5,  a6);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -324,10 +335,8 @@ bool  GOMP_loop_ordered_guided_start(long a1, long a2, long a3, long a4, long * 
 
 bool  GOMP_loop_ordered_runtime_start(long a1, long a2, long a3, long * a4, long * a5)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_ordered_runtime_start_p GOMP_loop_ordered_runtime_start_h = NULL;
-    if (GOMP_loop_ordered_runtime_start_h == NULL) {
-        GOMP_loop_ordered_runtime_start_h = (GOMP_loop_ordered_runtime_start_p)get_system_function_handle("GOMP_loop_ordered_runtime_start",(void*)GOMP_loop_ordered_runtime_start);
-    }
+    static void * GOMP_loop_ordered_runtime_start_slot = NULL;
+    GOMP_loop_ordered_runtime_start_p GOMP_loop_ordered_runtime_start_h = (GOMP_loop_ordered_runtime_start_p)tau_gomp_resolve_slot(&GOMP_loop_ordered_runtime_start_slot, "GOMP_loop_ordered_runtime_start", (void*)GOMP_loop_ordered_runtime_start);
     bool retval = tau_GOMP_loop_ordered_runtime_start(GOMP_loop_ordered_runtime_start_h, a1,  a2,  a3,  a4,  a5);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -341,10 +350,8 @@ bool  GOMP_loop_ordered_runtime_start(long a1, long a2, long a3, long * a4, long
 
 bool  GOMP_loop_static_next(long * a1, long * a2)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_static_next_p GOMP_loop_static_next_h = NULL;
-    if (GOMP_loop_static_next_h == NULL) {
-        GOMP_loop_static_next_h = (GOMP_loop_static_next_p)get_system_function_handle("GOMP_loop_static_next",(void*)GOMP_loop_static_next);
-    }
+    static void * GOMP_loop_static_next_slot = NULL;
+    GOMP_loop_static_next_p GOMP_loop_static_next_h = (GOMP_loop_static_next_p)tau_gomp_resolve_slot(&GOMP_loop_static_next_slot, "GOMP_loop_static_next", (void*)GOMP_loop_static_next);
     bool retval = tau_GOMP_loop_static_next(GOMP_loop_static_next_h, a1,  a2);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -357,10 +364,8 @@ bool  GOMP_loop_static_next(long * a1, long * a2)  {
 
 bool  GOMP_loop_dynamic_next(long * a1, long * a2)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_dynamic_next_p GOMP_loop_dynamic_next_h = NULL;
-    if (GOMP_loop_dynamic_next_h == NULL) {
-        GOMP_loop_dynamic_next_h = (GOMP_loop_dynamic_next_p)get_system_function_handle("GOMP_loop_dynamic_next",(void*)GOMP_loop_dynamic_next);
-    }
+    static void * GOMP_loop_dynamic_next_slot = NULL;
+    GOMP_loop_dynamic_next_p GOMP_loop_dynamic_next_h = (GOMP_loop_dynamic_next_p)tau_gomp_resolve_slot(&GOMP_loop_dynamic_next_slot, "GOMP_loop_dynamic_next", (void*)GOMP_loop_dynamic_next);
     bool retval = tau_GOMP_loop_dynamic_next (GOMP_loop_dynamic_next_h, a1,  a2);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -373,10 +378,8 @@ bool  GOMP_loop_dynamic_next(long * a1, long * a2)  {
 
 bool  GOMP_loop_guided_next(long * a1, long * a2)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_guided_next_p GOMP_loop_guided_next_h = NULL;
-    if (GOMP_loop_guided_next_h == NULL) {
-        GOMP_loop_guided_next_h = (GOMP_loop_guided_next_p)get_system_function_handle("GOMP_loop_guided_next",(void*)GOMP_loop_guided_next);
-    }
+    static void * GOMP_loop_guided_next_slot = NULL;
+    GOMP_loop_guided_next_p GOMP_loop_guided_next_h = (GOMP_loop_guided_next_p)tau_gomp_resolve_slot(&GOMP_loop_guided_next_slot, "GOMP_loop_guided_next", (void*)GOMP_loop_guided_next);
     bool retval = tau_GOMP_loop_guided_next (GOMP_loop_guided_next_h, a1,  a2);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -389,10 +392,8 @@ bool  GOMP_loop_guided_next(long * a1, long * a2)  {
 
 bool  GOMP_loop_runtime_next(long * a1, long * a2)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_runtime_next_p GOMP_loop_runtime_next_h = NULL;
-    if (GOMP_loop_runtime_next_h == NULL) {
-        GOMP_loop_runtime_next_h = (GOMP_loop_runtime_next_p)get_system_function_handle("GOMP_loop_runtime_next",(void*)GOMP_loop_runtime_next);
-    }
+    static void * GOMP_loop_runtime_next_slot = NULL;
+    GOMP_loop_runtime_next_p GOMP_loop_runtime_next_h = (GOMP_loop_runtime_next_p)tau_gomp_resolve_slot(&GOMP_loop_runtime_next_slot, "GOMP_loop_runtime_next", (void*)GOMP_loop_runtime_next);
     bool retval = tau_GOMP_loop_runtime_next(GOMP_loop_runtime_next_h, a1,  a2);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -405,10 +406,8 @@ bool  GOMP_loop_runtime_next(long * a1, long * a2)  {
 
 bool  GOMP_loop_ordered_static_next(long * a1, long * a2)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_ordered_static_next_p GOMP_loop_ordered_static_next_h = NULL;
-    if (GOMP_loop_ordered_static_next_h == NULL) {
-        GOMP_loop_ordered_static_next_h = (GOMP_loop_ordered_static_next_p)get_system_function_handle("GOMP_loop_ordered_static_next",(void*)GOMP_loop_ordered_static_next);
-    }
+    static void * GOMP_loop_ordered_static_next_slot = NULL;
+    GOMP_loop_ordered_static_next_p GOMP_loop_ordered_static_next_h = (GOMP_loop_ordered_static_next_p)tau_gomp_resolve_slot(&GOMP_loop_ordered_static_next_slot, "GOMP_loop_ordered_static_next", (void*)GOMP_loop_ordered_static_next);
     bool retval = tau_GOMP_loop_ordered_static_next(GOMP_loop_ordered_static_next_h, a1, a2);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -421,10 +420,8 @@ bool  GOMP_loop_ordered_static_next(long * a1, long * a2)  {
 
 bool  GOMP_loop_ordered_dynamic_next(long * a1, long * a2)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_ordered_dynamic_next_p GOMP_loop_ordered_dynamic_next_h = NULL;
-    if (GOMP_loop_ordered_dynamic_next_h == NULL) {
-        GOMP_loop_ordered_dynamic_next_h = (GOMP_loop_ordered_dynamic_next_p)get_system_function_handle("GOMP_loop_ordered_dynamic_next",(void*)GOMP_loop_ordered_dynamic_next);
-    }
+    static void * GOMP_loop_ordered_dynamic_next_slot = NULL;
+    GOMP_loop_ordered_dynamic_next_p GOMP_loop_ordered_dynamic_next_h = (GOMP_loop_ordered_dynamic_next_p)tau_gomp_resolve_slot(&GOMP_loop_ordered_dynamic_next_slot, "GOMP_loop_ordered_dynamic_next", (void*)GOMP_loop_ordered_dynamic_next);
     bool retval = tau_GOMP_loop_ordered_dynamic_next(GOMP_loop_ordered_dynamic_next_h, a1,  a2);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -437,10 +434,8 @@ bool  GOMP_loop_ordered_dynamic_next(long * a1, long * a2)  {
 
 bool  GOMP_loop_ordered_guided_next(long * a1, long * a2)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_ordered_guided_next_p GOMP_loop_ordered_guided_next_h = NULL;
-    if (GOMP_loop_ordered_guided_next_h == NULL) {
-        GOMP_loop_ordered_guided_next_h = (GOMP_loop_ordered_guided_next_p)get_system_function_handle("GOMP_loop_ordered_guided_next",(void*)GOMP_loop_ordered_guided_next);
-    }
+    static void * GOMP_loop_ordered_guided_next_slot = NULL;
+    GOMP_loop_ordered_guided_next_p GOMP_loop_ordered_guided_next_h = (GOMP_loop_ordered_guided_next_p)tau_gomp_resolve_slot(&GOMP_loop_ordered_guided_next_slot, "GOMP_loop_ordered_guided_next", (void*)GOMP_loop_ordered_guided_next);
     bool retval = tau_GOMP_loop_ordered_guided_next (GOMP_loop_ordered_guided_next_h, a1,  a2);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -453,10 +448,8 @@ bool  GOMP_loop_ordered_guided_next(long * a1, long * a2)  {
 
 bool  GOMP_loop_ordered_runtime_next(long * a1, long * a2)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_ordered_runtime_next_p GOMP_loop_ordered_runtime_next_h = NULL;
-    if (GOMP_loop_ordered_runtime_next_h == NULL) {
-        GOMP_loop_ordered_runtime_next_h = (GOMP_loop_ordered_runtime_next_p)get_system_function_handle("GOMP_loop_ordered_runtime_next",(void*)GOMP_loop_ordered_runtime_next);
-    }
+    static void * GOMP_loop_ordered_runtime_next_slot = NULL;
+    GOMP_loop_ordered_runtime_next_p GOMP_loop_ordered_runtime_next_h = (GOMP_loop_ordered_runtime_next_p)tau_gomp_resolve_slot(&GOMP_loop_ordered_runtime_next_slot, "GOMP_loop_ordered_runtime_next", (void*)GOMP_loop_ordered_runtime_next);
     bool retval = tau_GOMP_loop_ordered_runtime_next (GOMP_loop_ordered_runtime_next_h, a1,  a2);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -470,10 +463,8 @@ bool  GOMP_loop_ordered_runtime_next(long * a1, long * a2)  {
 
 void  GOMP_parallel_loop_static_start(void (*a1)(void *), void * a2, unsigned int a3, long a4, long a5, long a6, long a7)  {
     Tau_global_incr_insideTAU();
-    static GOMP_parallel_loop_static_start_p GOMP_parallel_loop_static_start_h = NULL;
-    if (GOMP_parallel_loop_static_start_h == NULL) {
-        GOMP_parallel_loop_static_start_h = (GOMP_parallel_loop_static_start_p)get_system_function_handle("GOMP_parallel_loop_static_start",(void*)GOMP_parallel_loop_static_start);
-    }
+    static void * GOMP_parallel_loop_static_start_slot = NULL;
+    GOMP_parallel_loop_static_start_p GOMP_parallel_loop_static_start_h = (GOMP_parallel_loop_static_start_p)tau_gomp_resolve_slot(&GOMP_parallel_loop_static_start_slot, "GOMP_parallel_loop_static_start", (void*)GOMP_parallel_loop_static_start);
     tau_GOMP_parallel_loop_static_start(GOMP_parallel_loop_static_start_h, a1,  a2,  a3,  a4,  a5,  a6,  a7);
     Tau_global_decr_insideTAU();
 }
@@ -485,10 +476,8 @@ void  GOMP_parallel_loop_static_start(void (*a1)(void *), void * a2, unsigned in
 
 void  GOMP_parallel_loop_dynamic_start(void (*a1)(void *), void * a2, unsigned int a3, long a4, long a5, long a6, long a7)  {
     Tau_global_incr_insideTAU();
-    static GOMP_parallel_loop_dynamic_start_p GOMP_parallel_loop_dynamic_start_h = NULL;
-    if (GOMP_parallel_loop_dynamic_start_h == NULL) {
-        GOMP_parallel_loop_dynamic_start_h = (GOMP_parallel_loop_dynamic_start_p)get_system_function_handle("GOMP_parallel_loop_dynamic_start",(void*)GOMP_parallel_loop_dynamic_start);
-    }
+    static void * GOMP_parallel_loop_dynamic_start_slot = NULL;
+    GOMP_parallel_loop_dynamic_start_p GOMP_parallel_loop_dynamic_start_h = (GOMP_parallel_loop_dynamic_start_p)tau_gomp_resolve_slot(&GOMP_parallel_loop_dynamic_start_slot, "GOMP_parallel_loop_dynamic_start", (void*)GOMP_parallel_loop_dynamic_start);
     tau_GOMP_parallel_loop_dynamic_start(GOMP_parallel_loop_dynamic_start_h, a1,  a2,  a3,  a4,  a5,  a6,  a7);
     Tau_global_decr_insideTAU();
 }
@@ -500,10 +489,8 @@ void  GOMP_parallel_loop_dynamic_start(void (*a1)(void *), void * a2, unsigned i
 
 void  GOMP_parallel_loop_guided_start(void (*a1)(void *), void * a2, unsigned int a3, long a4, long a5, long a6, long a7)  {
     Tau_global_incr_insideTAU();
-    static GOMP_parallel_loop_guided_start_p GOMP_parallel_loop_guided_start_h = NULL;
-    if (GOMP_parallel_loop_guided_start_h == NULL) {
-        GOMP_parallel_loop_guided_start_h = (GOMP_parallel_loop_guided_start_p)get_system_function_handle("GOMP_parallel_loop_guided_start",(void*)GOMP_parallel_loop_guided_start);
-    }
+    static void * GOMP_parallel_loop_guided_start_slot = NULL;
+    GOMP_parallel_loop_guided_start_p GOMP_parallel_loop_guided_start_h = (GOMP_parallel_loop_guided_start_p)tau_gomp_resolve_slot(&GOMP_parallel_loop_guided_start_slot, "GOMP_parallel_loop_guided_start", (void*)GOMP_parallel_loop_guided_start);
     tau_GOMP_parallel_loop_guided_start(GOMP_parallel_loop_guided_start_h, a1,  a2,  a3,  a4,  a5,  a6,  a7);
     Tau_global_decr_insideTAU();
 }
@@ -515,10 +502,8 @@ void  GOMP_parallel_loop_guided_start(void (*a1)(void *), void * a2, unsigned in
 
 void  GOMP_parallel_loop_runtime_start(void (*a1)(void *), void * a2, unsigned int a3, long a4, long a5, long a6)  {
     Tau_global_incr_insideTAU();
-    static GOMP_parallel_loop_runtime_start_p GOMP_parallel_loop_runtime_start_h = NULL;
-    if (GOMP_parallel_loop_runtime_start_h == NULL) {
-        GOMP_parallel_loop_runtime_start_h = (GOMP_parallel_loop_runtime_start_p)get_system_function_handle("GOMP_parallel_loop_runtime_start",(void*)GOMP_parallel_loop_runtime_start);
-    }
+    static void * GOMP_parallel_loop_runtime_start_slot = NULL;
+    GOMP_parallel_loop_runtime_start_p GOMP_parallel_loop_runtime_start_h = (GOMP_parallel_loop_runtime_start_p)tau_gomp_resolve_slot(&GOMP_parallel_loop_runtime_start_slot, "GOMP_parallel_loop_runtime_start", (void*)GOMP_parallel_loop_runtime_start);
     tau_GOMP_parallel_loop_runtime_start(GOMP_parallel_loop_runtime_start_h, a1,  a2,  a3,  a4,  a5,  a6);
     Tau_global_decr_insideTAU();
 }
@@ -530,10 +515,8 @@ void  GOMP_parallel_loop_runtime_start(void (*a1)(void *), void * a2, unsigned i
 
 void  GOMP_loop_end()  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_end_p GOMP_loop_end_h = NULL;
-    if (GOMP_loop_end_h == NULL) {
-        GOMP_loop_end_h = (GOMP_loop_end_p)get_system_function_handle("GOMP_loop_end",(void*)GOMP_loop_end);
-    }
+    static void * GOMP_loop_end_slot = NULL;
+    GOMP_loop_end_p GOMP_loop_end_h = (GOMP_loop_end_p)tau_gomp_resolve_slot(&GOMP_loop_end_slot, "GOMP_loop_end", (void*)GOMP_loop_end);
     tau_GOMP_loop_end(GOMP_loop_end_h);
     Tau_global_decr_insideTAU();
 }
@@ -545,10 +528,8 @@ void  GOMP_loop_end()  {
 
 void  GOMP_loop_end_nowait()  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_end_nowait_p GOMP_loop_end_nowait_h = NULL;
-    if (GOMP_loop_end_nowait_h == NULL) {
-        GOMP_loop_end_nowait_h = (GOMP_loop_end_nowait_p)get_system_function_handle("GOMP_loop_end_nowait",(void*)GOMP_loop_end_nowait);
-    }
+    static void * GOMP_loop_end_nowait_slot = NULL;
+    GOMP_loop_end_nowait_p GOMP_loop_end_nowait_h = (GOMP_loop_end_nowait_p)tau_gomp_resolve_slot(&GOMP_loop_end_nowait_slot, "GOMP_loop_end_nowait", (void*)GOMP_loop_end_nowait);
     tau_GOMP_loop_end_nowait(GOMP_loop_end_nowait_h);
     Tau_global_decr_insideTAU();
 }
@@ -561,10 +542,8 @@ void  GOMP_loop_end_nowait()  {
 
 bool  GOMP_loop_ull_static_start(bool a1, unsigned long long a2, unsigned long long a3, unsigned long long a4, unsigned long long a5, unsigned long long * a6, unsigned long long * a7)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_ull_static_start_p GOMP_loop_ull_static_start_h = NULL;
-    if (GOMP_loop_ull_static_start_h == NULL) {
-        GOMP_loop_ull_static_start_h = (GOMP_loop_ull_static_start_p)get_system_function_handle("GOMP_loop_ull_static_start",(void*)GOMP_loop_ull_static_start);
-    }
+    static void * GOMP_loop_ull_static_start_slot = NULL;
+    GOMP_loop_ull_static_start_p GOMP_loop_ull_static_start_h = (GOMP_loop_ull_static_start_p)tau_gomp_resolve_slot(&GOMP_loop_ull_static_start_slot, "GOMP_loop_ull_static_start", (void*)GOMP_loop_ull_static_start);
     bool retval = tau_GOMP_loop_ull_static_start(GOMP_loop_ull_static_start_h, a1,  a2,  a3,  a4,  a5,  a6,  a7);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -577,10 +556,8 @@ bool  GOMP_loop_ull_static_start(bool a1, unsigned long long a2, unsigned long l
 
 bool  GOMP_loop_ull_dynamic_start(bool a1, unsigned long long a2, unsigned long long a3, unsigned long long a4, unsigned long long a5, unsigned long long * a6, unsigned long long * a7)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_ull_dynamic_start_p GOMP_loop_ull_dynamic_start_h = NULL;
-    if (GOMP_loop_ull_dynamic_start_h == NULL) {
-        GOMP_loop_ull_dynamic_start_h = (GOMP_loop_ull_dynamic_start_p)get_system_function_handle("GOMP_loop_ull_dynamic_start",(void*)GOMP_loop_ull_dynamic_start);
-    }
+    static void * GOMP_loop_ull_dynamic_start_slot = NULL;
+    GOMP_loop_ull_dynamic_start_p GOMP_loop_ull_dynamic_start_h = (GOMP_loop_ull_dynamic_start_p)tau_gomp_resolve_slot(&GOMP_loop_ull_dynamic_start_slot, "GOMP_loop_ull_dynamic_start", (void*)GOMP_loop_ull_dynamic_start);
     bool retval = tau_GOMP_loop_ull_dynamic_start(GOMP_loop_ull_dynamic_start_h, a1,  a2,  a3,  a4,  a5,  a6,  a7);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -593,10 +570,8 @@ bool  GOMP_loop_ull_dynamic_start(bool a1, unsigned long long a2, unsigned long 
 
 bool  GOMP_loop_ull_guided_start(bool a1, unsigned long long a2, unsigned long long a3, unsigned long long a4, unsigned long long a5, unsigned long long * a6, unsigned long long * a7)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_ull_guided_start_p GOMP_loop_ull_guided_start_h = NULL;
-    if (GOMP_loop_ull_guided_start_h == NULL) {
-        GOMP_loop_ull_guided_start_h = (GOMP_loop_ull_guided_start_p)get_system_function_handle("GOMP_loop_ull_guided_start",(void*)GOMP_loop_ull_guided_start);
-    }
+    static void * GOMP_loop_ull_guided_start_slot = NULL;
+    GOMP_loop_ull_guided_start_p GOMP_loop_ull_guided_start_h = (GOMP_loop_ull_guided_start_p)tau_gomp_resolve_slot(&GOMP_loop_ull_guided_start_slot, "GOMP_loop_ull_guided_start", (void*)GOMP_loop_ull_guided_start);
     bool retval = tau_GOMP_loop_ull_guided_start(GOMP_loop_ull_guided_start_h, a1,  a2,  a3,  a4,  a5,  a6,  a7);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -609,10 +584,8 @@ bool  GOMP_loop_ull_guided_start(bool a1, unsigned long long a2, unsigned long l
 
 bool  GOMP_loop_ull_runtime_start(bool a1, unsigned long long a2, unsigned long long a3, unsigned long long a4, unsigned long long * a5, unsigned long long * a6)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_ull_runtime_start_p GOMP_loop_ull_runtime_start_h = NULL;
-    if (GOMP_loop_ull_runtime_start_h == NULL) {
-        GOMP_loop_ull_runtime_start_h = (GOMP_loop_ull_runtime_start_p)get_system_function_handle("GOMP_loop_ull_runtime_start",(void*)GOMP_loop_ull_runtime_start);
-    }
+    static void * GOMP_loop_ull_runtime_start_slot = NULL;
+    GOMP_loop_ull_runtime_start_p GOMP_loop_ull_runtime_start_h = (GOMP_loop_ull_runtime_start_p)tau_gomp_resolve_slot(&GOMP_loop_ull_runtime_start_slot, "GOMP_loop_ull_runtime_start", (void*)GOMP_loop_ull_runtime_start);
     bool retval = tau_GOMP_loop_ull_runtime_start(GOMP_loop_ull_runtime_start_h, a1,  a2,  a3,  a4,  a5,  a6);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -625,10 +598,8 @@ bool  GOMP_loop_ull_runtime_start(bool a1, unsigned long long a2, unsigned long 
 
 bool  GOMP_loop_ull_ordered_static_start(bool a1, unsigned long long a2, unsigned long long a3, unsigned long long a4, unsigned long long a5, unsigned long long * a6, unsigned long long * a7)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_ull_ordered_static_start_p GOMP_loop_ull_ordered_static_start_h = NULL;
-    if (GOMP_loop_ull_ordered_static_start_h == NULL) {
-        GOMP_loop_ull_ordered_static_start_h = (GOMP_loop_ull_ordered_static_start_p)get_system_function_handle("GOMP_loop_ull_ordered_static_start",(void*)GOMP_loop_ull_ordered_static_start);
-    }
+    static void * GOMP_loop_ull_ordered_static_start_slot = NULL;
+    GOMP_loop_ull_ordered_static_start_p GOMP_loop_ull_ordered_static_start_h = (GOMP_loop_ull_ordered_static_start_p)tau_gomp_resolve_slot(&GOMP_loop_ull_ordered_static_start_slot, "GOMP_loop_ull_ordered_static_start", (void*)GOMP_loop_ull_ordered_static_start);
     bool retval = tau_GOMP_loop_ull_ordered_static_start(GOMP_loop_ull_ordered_static_start_h, a1,  a2,  a3,  a4,  a5,  a6,  a7);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -641,10 +612,8 @@ bool  GOMP_loop_ull_ordered_static_start(bool a1, unsigned long long a2, unsigne
 
 bool  GOMP_loop_ull_ordered_dynamic_start(bool a1, unsigned long long a2, unsigned long long a3, unsigned long long a4, unsigned long long a5, unsigned long long * a6, unsigned long long * a7)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_ull_ordered_dynamic_start_p GOMP_loop_ull_ordered_dynamic_start_h = NULL;
-    if (GOMP_loop_ull_ordered_dynamic_start_h == NULL) {
-        GOMP_loop_ull_ordered_dynamic_start_h = (GOMP_loop_ull_ordered_dynamic_start_p)get_system_function_handle("GOMP_loop_ull_ordered_dynamic_start",(void*)GOMP_loop_ull_ordered_dynamic_start);
-    }
+    static void * GOMP_loop_ull_ordered_dynamic_start_slot = NULL;
+    GOMP_loop_ull_ordered_dynamic_start_p GOMP_loop_ull_ordered_dynamic_start_h = (GOMP_loop_ull_ordered_dynamic_start_p)tau_gomp_resolve_slot(&GOMP_loop_ull_ordered_dynamic_start_slot, "GOMP_loop_ull_ordered_dynamic_start", (void*)GOMP_loop_ull_ordered_dynamic_start);
     bool retval = tau_GOMP_loop_ull_ordered_dynamic_start(GOMP_loop_ull_ordered_dynamic_start_h, a1,  a2,  a3,  a4,  a5,  a6,  a7);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -657,10 +626,8 @@ bool  GOMP_loop_ull_ordered_dynamic_start(bool a1, unsigned long long a2, unsign
 
 bool  GOMP_loop_ull_ordered_guided_start(bool a1, unsigned long long a2, unsigned long long a3, unsigned long long a4, unsigned long long a5, unsigned long long * a6, unsigned long long * a7)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_ull_ordered_guided_start_p GOMP_loop_ull_ordered_guided_start_h = NULL;
-    if (GOMP_loop_ull_ordered_guided_start_h == NULL) {
-        GOMP_loop_ull_ordered_guided_start_h = (GOMP_loop_ull_ordered_guided_start_p)get_system_function_handle("GOMP_loop_ull_ordered_guided_start",(void*)GOMP_loop_ull_ordered_guided_start);
-    }
+    static void * GOMP_loop_ull_ordered_guided_start_slot = NULL;
+    GOMP_loop_ull_ordered_guided_start_p GOMP_loop_ull_ordered_guided_start_h = (GOMP_loop_ull_ordered_guided_start_p)tau_gomp_resolve_slot(&GOMP_loop_ull_ordered_guided_start_slot, "GOMP_loop_ull_ordered_guided_start", (void*)GOMP_loop_ull_ordered_guided_start);
     bool retval = tau_GOMP_loop_ull_ordered_guided_start(GOMP_loop_ull_ordered_guided_start_h, a1,  a2,  a3,  a4,  a5,  a6,  a7);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -673,10 +640,8 @@ bool  GOMP_loop_ull_ordered_guided_start(bool a1, unsigned long long a2, unsigne
 
 bool  GOMP_loop_ull_ordered_runtime_start(bool a1, unsigned long long a2, unsigned long long a3, unsigned long long a4, unsigned long long * a5, unsigned long long * a6)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_ull_ordered_runtime_start_p GOMP_loop_ull_ordered_runtime_start_h = NULL;
-    if (GOMP_loop_ull_ordered_runtime_start_h == NULL) {
-        GOMP_loop_ull_ordered_runtime_start_h = (GOMP_loop_ull_ordered_runtime_start_p)get_system_function_handle("GOMP_loop_ull_ordered_runtime_start",(void*)GOMP_loop_ull_ordered_runtime_start);
-    }
+    static void * GOMP_loop_ull_ordered_runtime_start_slot = NULL;
+    GOMP_loop_ull_ordered_runtime_start_p GOMP_loop_ull_ordered_runtime_start_h = (GOMP_loop_ull_ordered_runtime_start_p)tau_gomp_resolve_slot(&GOMP_loop_ull_ordered_runtime_start_slot, "GOMP_loop_ull_ordered_runtime_start", (void*)GOMP_loop_ull_ordered_runtime_start);
     bool retval = tau_GOMP_loop_ull_ordered_runtime_start(GOMP_loop_ull_ordered_runtime_start_h, a1,  a2,  a3,  a4,  a5,  a6);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -689,10 +654,8 @@ bool  GOMP_loop_ull_ordered_runtime_start(bool a1, unsigned long long a2, unsign
 
 bool  GOMP_loop_ull_static_next(unsigned long long * a1, unsigned long long * a2)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_ull_static_next_p GOMP_loop_ull_static_next_h = NULL;
-    if (GOMP_loop_ull_static_next_h == NULL) {
-        GOMP_loop_ull_static_next_h = (GOMP_loop_ull_static_next_p)get_system_function_handle("GOMP_loop_ull_static_next",(void*)GOMP_loop_ull_static_next);
-    }
+    static void * GOMP_loop_ull_static_next_slot = NULL;
+    GOMP_loop_ull_static_next_p GOMP_loop_ull_static_next_h = (GOMP_loop_ull_static_next_p)tau_gomp_resolve_slot(&GOMP_loop_ull_static_next_slot, "GOMP_loop_ull_static_next", (void*)GOMP_loop_ull_static_next);
     bool retval = tau_GOMP_loop_ull_static_next(GOMP_loop_ull_static_next_h, a1,  a2);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -705,10 +668,8 @@ bool  GOMP_loop_ull_static_next(unsigned long long * a1, unsigned long long * a2
 
 bool  GOMP_loop_ull_dynamic_next(unsigned long long * a1, unsigned long long * a2)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_ull_dynamic_next_p GOMP_loop_ull_dynamic_next_h = NULL;
-    if (GOMP_loop_ull_dynamic_next_h == NULL) {
-        GOMP_loop_ull_dynamic_next_h = (GOMP_loop_ull_dynamic_next_p)get_system_function_handle("GOMP_loop_ull_dynamic_next",(void*)GOMP_loop_ull_dynamic_next);
-    }
+    static void * GOMP_loop_ull_dynamic_next_slot = NULL;
+    GOMP_loop_ull_dynamic_next_p GOMP_loop_ull_dynamic_next_h = (GOMP_loop_ull_dynamic_next_p)tau_gomp_resolve_slot(&GOMP_loop_ull_dynamic_next_slot, "GOMP_loop_ull_dynamic_next", (void*)GOMP_loop_ull_dynamic_next);
     bool retval = tau_GOMP_loop_ull_dynamic_next(GOMP_loop_ull_dynamic_next_h, a1,  a2);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -721,10 +682,8 @@ bool  GOMP_loop_ull_dynamic_next(unsigned long long * a1, unsigned long long * a
 
 bool  GOMP_loop_ull_guided_next(unsigned long long * a1, unsigned long long * a2)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_ull_guided_next_p GOMP_loop_ull_guided_next_h = NULL;
-    if (GOMP_loop_ull_guided_next_h == NULL) {
-        GOMP_loop_ull_guided_next_h = (GOMP_loop_ull_guided_next_p)get_system_function_handle("GOMP_loop_ull_guided_next",(void*)GOMP_loop_ull_guided_next);
-    }
+    static void * GOMP_loop_ull_guided_next_slot = NULL;
+    GOMP_loop_ull_guided_next_p GOMP_loop_ull_guided_next_h = (GOMP_loop_ull_guided_next_p)tau_gomp_resolve_slot(&GOMP_loop_ull_guided_next_slot, "GOMP_loop_ull_guided_next", (void*)GOMP_loop_ull_guided_next);
     bool retval = tau_GOMP_loop_ull_guided_next(GOMP_loop_ull_guided_next_h, a1,  a2);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -737,10 +696,8 @@ bool  GOMP_loop_ull_guided_next(unsigned long long * a1, unsigned long long * a2
 
 bool  GOMP_loop_ull_runtime_next(unsigned long long * a1, unsigned long long * a2)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_ull_runtime_next_p GOMP_loop_ull_runtime_next_h = NULL;
-    if (GOMP_loop_ull_runtime_next_h == NULL) {
-        GOMP_loop_ull_runtime_next_h = (GOMP_loop_ull_runtime_next_p)get_system_function_handle("GOMP_loop_ull_runtime_next",(void*)GOMP_loop_ull_runtime_next);
-    }
+    static void * GOMP_loop_ull_runtime_next_slot = NULL;
+    GOMP_loop_ull_runtime_next_p GOMP_loop_ull_runtime_next_h = (GOMP_loop_ull_runtime_next_p)tau_gomp_resolve_slot(&GOMP_loop_ull_runtime_next_slot, "GOMP_loop_ull_runtime_next", (void*)GOMP_loop_ull_runtime_next);
     bool retval = tau_GOMP_loop_ull_runtime_next(GOMP_loop_ull_runtime_next_h, a1,  a2);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -753,10 +710,8 @@ bool  GOMP_loop_ull_runtime_next(unsigned long long * a1, unsigned long long * a
 
 bool  GOMP_loop_ull_ordered_static_next(unsigned long long * a1, unsigned long long * a2)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_ull_ordered_static_next_p GOMP_loop_ull_ordered_static_next_h = NULL;
-    if (GOMP_loop_ull_ordered_static_next_h == NULL) {
-        GOMP_loop_ull_ordered_static_next_h = (GOMP_loop_ull_ordered_static_next_p)get_system_function_handle("GOMP_loop_ull_ordered_static_next",(void*)GOMP_loop_ull_ordered_static_next);
-    }
+    static void * GOMP_loop_ull_ordered_static_next_slot = NULL;
+    GOMP_loop_ull_ordered_static_next_p GOMP_loop_ull_ordered_static_next_h = (GOMP_loop_ull_ordered_static_next_p)tau_gomp_resolve_slot(&GOMP_loop_ull_ordered_static_next_slot, "GOMP_loop_ull_ordered_static_next", (void*)GOMP_loop_ull_ordered_static_next);
     bool retval = tau_GOMP_loop_ull_ordered_static_next(GOMP_loop_ull_ordered_static_next_h, a1,  a2);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -769,10 +724,8 @@ bool  GOMP_loop_ull_ordered_static_next(unsigned long long * a1, unsigned long l
 
 bool  GOMP_loop_ull_ordered_dynamic_next(unsigned long long * a1, unsigned long long * a2)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_ull_ordered_dynamic_next_p GOMP_loop_ull_ordered_dynamic_next_h = NULL;
-    if (GOMP_loop_ull_ordered_dynamic_next_h == NULL) {
-        GOMP_loop_ull_ordered_dynamic_next_h = (GOMP_loop_ull_ordered_dynamic_next_p)get_system_function_handle("GOMP_loop_ull_ordered_dynamic_next",(void*)GOMP_loop_ull_ordered_dynamic_next);
-    }
+    static void * GOMP_loop_ull_ordered_dynamic_next_slot = NULL;
+    GOMP_loop_ull_ordered_dynamic_next_p GOMP_loop_ull_ordered_dynamic_next_h = (GOMP_loop_ull_ordered_dynamic_next_p)tau_gomp_resolve_slot(&GOMP_loop_ull_ordered_dynamic_next_slot, "GOMP_loop_ull_ordered_dynamic_next", (void*)GOMP_loop_ull_ordered_dynamic_next);
     bool retval = tau_GOMP_loop_ull_ordered_dynamic_next(GOMP_loop_ull_ordered_dynamic_next_h, a1,  a2);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -785,10 +738,8 @@ bool  GOMP_loop_ull_ordered_dynamic_next(unsigned long long * a1, unsigned long 
 
 bool  GOMP_loop_ull_ordered_guided_next(unsigned long long * a1, unsigned long long * a2)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_ull_ordered_guided_next_p GOMP_loop_ull_ordered_guided_next_h = NULL;
-    if (GOMP_loop_ull_ordered_guided_next_h == NULL) {
-        GOMP_loop_ull_ordered_guided_next_h = (GOMP_loop_ull_ordered_guided_next_p)get_system_function_handle("GOMP_loop_ull_ordered_guided_next",(void*)GOMP_loop_ull_ordered_guided_next);
-    }
+    static void * GOMP_loop_ull_ordered_guided_next_slot = NULL;
+    GOMP_loop_ull_ordered_guided_next_p GOMP_loop_ull_ordered_guided_next_h = (GOMP_loop_ull_ordered_guided_next_p)tau_gomp_resolve_slot(&GOMP_loop_ull_ordered_guided_next_slot, "GOMP_loop_ull_ordered_guided_next", (void*)GOMP_loop_ull_ordered_guided_next);
     bool retval = tau_GOMP_loop_ull_ordered_guided_next(GOMP_loop_ull_ordered_guided_next_h, a1,  a2);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -801,10 +752,8 @@ bool  GOMP_loop_ull_ordered_guided_next(unsigned long long * a1, unsigned long l
 
 bool  GOMP_loop_ull_ordered_runtime_next(unsigned long long * a1, unsigned long long * a2)  {
     Tau_global_incr_insideTAU();
-    static GOMP_loop_ull_ordered_runtime_next_p GOMP_loop_ull_ordered_runtime_next_h = NULL;
-    if (GOMP_loop_ull_ordered_runtime_next_h == NULL) {
-        GOMP_loop_ull_ordered_runtime_next_h = (GOMP_loop_ull_ordered_runtime_next_p)get_system_function_handle("GOMP_loop_ull_ordered_runtime_next",(void*)GOMP_loop_ull_ordered_runtime_next);
-    }
+    static void * GOMP_loop_ull_ordered_runtime_next_slot = NULL;
+    GOMP_loop_ull_ordered_runtime_next_p GOMP_loop_ull_ordered_runtime_next_h = (GOMP_loop_ull_ordered_runtime_next_p)tau_gomp_resolve_slot(&GOMP_loop_ull_ordered_runtime_next_slot, "GOMP_loop_ull_ordered_runtime_next", (void*)GOMP_loop_ull_ordered_runtime_next);
     bool retval = tau_GOMP_loop_ull_ordered_runtime_next(GOMP_loop_ull_ordered_runtime_next_h, a1,  a2);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -818,10 +767,8 @@ bool  GOMP_loop_ull_ordered_runtime_next(unsigned long long * a1, unsigned long 
 
 void  GOMP_ordered_start()  {
     Tau_global_incr_insideTAU();
-    static GOMP_ordered_start_p GOMP_ordered_start_h = NULL;
-    if (GOMP_ordered_start_h == NULL) {
-        GOMP_ordered_start_h = (GOMP_ordered_start_p)get_system_function_handle("GOMP_ordered_start",(void*)GOMP_ordered_start);
-    }
+    static void * GOMP_ordered_start_slot = NULL;
+    GOMP_ordered_start_p GOMP_ordered_start_h = (GOMP_ordered_start_p)tau_gomp_resolve_slot(&GOMP_ordered_start_slot, "GOMP_ordered_start", (void*)GOMP_ordered_start);
     tau_GOMP_ordered_start(GOMP_ordered_start_h);
     Tau_global_decr_insideTAU();
 }
@@ -833,10 +780,8 @@ void  GOMP_ordered_start()  {
 
 void  GOMP_ordered_end()  {
     Tau_global_incr_insideTAU();
-    static GOMP_ordered_end_p GOMP_ordered_end_h = NULL;
-    if (GOMP_ordered_end_h == NULL) {
-        GOMP_ordered_end_h = (GOMP_ordered_end_p)get_system_function_handle("GOMP_ordered_end",(void*)GOMP_ordered_end);
-    }
+    static void * GOMP_ordered_end_slot = NULL;
+    GOMP_ordered_end_p GOMP_ordered_end_h = (GOMP_ordered_end_p)tau_gomp_resolve_slot(&GOMP_ordered_end_slot, "GOMP_ordered_end", (void*)GOMP_ordered_end);
     tau_GOMP_ordered_end(GOMP_ordered_end_h);
     Tau_global_decr_insideTAU();
 }
@@ -847,10 +792,8 @@ void  GOMP_ordered_end()  {
 
 void  GOMP_parallel_start(void (*a1)(void *), void * a2, unsigned int a3)  {
     Tau_global_incr_insideTAU();
-    static GOMP_parallel_start_p GOMP_parallel_start_h = NULL;
-    if (!GOMP_parallel_start_h) {
-        GOMP_parallel_start_h = (GOMP_parallel_start_p)get_system_function_handle("GOMP_parallel_start",(void*)GOMP_parallel_start); 
-    }
+    static void * GOMP_parallel_start_slot = NULL;
+    GOMP_parallel_start_p GOMP_parallel_start_h = (GOMP_parallel_start_p)tau_gomp_resolve_slot(&GOMP_parallel_start_slot, "GOMP_parallel_start", (void*)GOMP_parallel_start);
     tau_GOMP_parallel_start(GOMP_parallel_start_h, a1,  a2,  a3);
     Tau_global_decr_insideTAU();
 }
@@ -862,10 +805,8 @@ void  GOMP_parallel_start(void (*a1)(void *), void * a2, unsigned int a3)  {
 
 void  GOMP_parallel_end()  {
     Tau_global_incr_insideTAU();
-    static GOMP_parallel_end_p GOMP_parallel_end_h = NULL;
-    if (GOMP_parallel_end_h == NULL) {
-        GOMP_parallel_end_h = (GOMP_parallel_end_p)get_system_function_handle("GOMP_parallel_end",(void*)GOMP_parallel_end);
-    }
+    static void * GOMP_parallel_end_slot = NULL;
+    GOMP_parallel_end_p GOMP_parallel_end_h = (GOMP_parallel_end_p)tau_gomp_resolve_slot(&GOMP_parallel_end_slot, "GOMP_parallel_end", (void*)GOMP_parallel_end);
     tau_GOMP_parallel_end(GOMP_parallel_end_h);
     Tau_global_decr_insideTAU();
 }
@@ -877,10 +818,8 @@ void  GOMP_parallel_end()  {
 
 void  GOMP_task(void (*a1)(void *), void * a2, void (*a3)(void *, void *), long a4, long a5, bool a6, unsigned int a7)  {
     Tau_global_incr_insideTAU();
-    static GOMP_task_p GOMP_task_h = NULL;
-    if (GOMP_task_h == NULL) {
-        GOMP_task_h = (GOMP_task_p)get_system_function_handle("GOMP_task",(void*)GOMP_task);
-    }
+    static void * GOMP_task_slot = NULL;
+    GOMP_task_p GOMP_task_h = (GOMP_task_p)tau_gomp_resolve_slot(&GOMP_task_slot, "GOMP_task", (void*)GOMP_task);
     tau_GOMP_task(GOMP_task_h, a1,  a2,  a3,  a4,  a5,  a6,  a7);
     Tau_global_decr_insideTAU();
 }
@@ -892,10 +831,8 @@ void  GOMP_task(void (*a1)(void *), void * a2, void (*a3)(void *, void *), long 
 
 void  GOMP_taskwait()  {
     Tau_global_incr_insideTAU();
-    static GOMP_taskwait_p GOMP_taskwait_h = NULL;
-    if (GOMP_taskwait_h == NULL) {
-        GOMP_taskwait_h = (GOMP_taskwait_p)get_system_function_handle("GOMP_taskwait",(void*)GOMP_taskwait);
-    }
+    static void * GOMP_taskwait_slot = NULL;
+    GOMP_taskwait_p GOMP_taskwait_h = (GOMP_taskwait_p)tau_gomp_resolve_slot(&GOMP_taskwait_slot, "GOMP_taskwait", (void*)GOMP_taskwait);
     tau_GOMP_taskwait(GOMP_taskwait_h);
     Tau_global_decr_insideTAU();
 }
@@ -906,10 +843,8 @@ void  GOMP_taskwait()  {
 
 void  GOMP_taskyield()  {
     Tau_global_incr_insideTAU();
-    static GOMP_taskyield_p GOMP_taskyield_h = NULL;
-    if (GOMP_taskyield_h == NULL) {
-        GOMP_taskyield_h = (GOMP_taskyield_p)get_system_function_handle("GOMP_taskyield",(void*)GOMP_taskyield);
-    }
+    static void * GOMP_taskyield_slot = NULL;
+    GOMP_taskyield_p GOMP_taskyield_h = (GOMP_taskyield_p)tau_gomp_resolve_slot(&GOMP_taskyield_slot, "GOMP_taskyield", (void*)GOMP_taskyield);
     tau_GOMP_taskyield(GOMP_taskyield_h);
     Tau_global_decr_insideTAU();
 }
@@ -923,10 +858,8 @@ void  GOMP_taskyield()  {
 
 unsigned int  GOMP_sections_start(unsigned int a1)  {
     Tau_global_incr_insideTAU();
-    static GOMP_sections_start_p GOMP_sections_start_h = NULL;
-    if (GOMP_sections_start_h == NULL) {
-        GOMP_sections_start_h = (GOMP_sections_start_p)get_system_function_handle("GOMP_sections_start",(void*)GOMP_sections_start);
-    }
+    static void * GOMP_sections_start_slot = NULL;
+    GOMP_sections_start_p GOMP_sections_start_h = (GOMP_sections_start_p)tau_gomp_resolve_slot(&GOMP_sections_start_slot, "GOMP_sections_start", (void*)GOMP_sections_start);
     unsigned int retval = tau_GOMP_sections_start(GOMP_sections_start_h, a1);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -940,10 +873,8 @@ unsigned int  GOMP_sections_start(unsigned int a1)  {
 
 unsigned int  GOMP_sections_next()  {
     Tau_global_incr_insideTAU();
-    static GOMP_sections_next_p GOMP_sections_next_h = NULL;
-    if (GOMP_sections_next_h == NULL) {
-        GOMP_sections_next_h = (GOMP_sections_next_p)get_system_function_handle("GOMP_sections_next",(void*)GOMP_sections_next);
-    }
+    static void * GOMP_sections_next_slot = NULL;
+    GOMP_sections_next_p GOMP_sections_next_h = (GOMP_sections_next_p)tau_gomp_resolve_slot(&GOMP_sections_next_slot, "GOMP_sections_next", (void*)GOMP_sections_next);
     unsigned int retval = tau_GOMP_sections_next(GOMP_sections_next_h);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -957,10 +888,8 @@ unsigned int  GOMP_sections_next()  {
 
 void  GOMP_parallel_sections_start(void (*a1)(void *), void * a2, unsigned int a3, unsigned int a4)  {
     Tau_global_incr_insideTAU();
-    static GOMP_parallel_sections_start_p GOMP_parallel_sections_start_h = NULL;
-    if (GOMP_parallel_sections_start_h == NULL) {
-        GOMP_parallel_sections_start_h = (GOMP_parallel_sections_start_p)get_system_function_handle("GOMP_parallel_sections_start",(void*)GOMP_parallel_sections_start);
-    }
+    static void * GOMP_parallel_sections_start_slot = NULL;
+    GOMP_parallel_sections_start_p GOMP_parallel_sections_start_h = (GOMP_parallel_sections_start_p)tau_gomp_resolve_slot(&GOMP_parallel_sections_start_slot, "GOMP_parallel_sections_start", (void*)GOMP_parallel_sections_start);
     tau_GOMP_parallel_sections_start(GOMP_parallel_sections_start_h, a1,  a2,  a3,  a4);
     Tau_global_decr_insideTAU();
 }
@@ -972,10 +901,8 @@ void  GOMP_parallel_sections_start(void (*a1)(void *), void * a2, unsigned int a
 
 void  GOMP_sections_end()  {
     Tau_global_incr_insideTAU();
-    static GOMP_sections_end_p GOMP_sections_end_h = NULL;
-    if (GOMP_sections_end_h == NULL) {
-        GOMP_sections_end_h = (GOMP_sections_end_p)get_system_function_handle("GOMP_sections_end",(void*)GOMP_sections_end);
-    }
+    static void * GOMP_sections_end_slot = NULL;
+    GOMP_sections_end_p GOMP_sections_end_h = (GOMP_sections_end_p)tau_gomp_resolve_slot(&GOMP_sections_end_slot, "GOMP_sections_end", (void*)GOMP_sections_end);
     tau_GOMP_sections_end(GOMP_sections_end_h);
     Tau_global_decr_insideTAU();
 }
@@ -987,10 +914,8 @@ void  GOMP_sections_end()  {
 
 void  GOMP_sections_end_nowait()  {
     Tau_global_incr_insideTAU();
-    static GOMP_sections_end_nowait_p GOMP_sections_end_nowait_h = NULL;
-    if (GOMP_sections_end_nowait_h == NULL) {
-        GOMP_sections_end_nowait_h = (GOMP_sections_end_nowait_p)get_system_function_handle("GOMP_sections_end_nowait",(void*)GOMP_sections_end_nowait);
-    }
+    static void * GOMP_sections_end_nowait_slot = NULL;
+    GOMP_sections_end_nowait_p GOMP_sections_end_nowait_h = (GOMP_sections_end_nowait_p)tau_gomp_resolve_slot(&GOMP_sections_end_nowait_slot, "GOMP_sections_end_nowait", (void*)GOMP_sections_end_nowait);
     tau_GOMP_sections_end_nowait(GOMP_sections_end_nowait_h);
     Tau_global_decr_insideTAU();
 }
@@ -1002,10 +927,8 @@ void  GOMP_sections_end_nowait()  {
 
 bool  GOMP_single_start()  {
     Tau_global_incr_insideTAU();
-    static GOMP_single_start_p GOMP_single_start_h = NULL;
-    if (GOMP_single_start_h == NULL) {
-        GOMP_single_start_h = (GOMP_single_start_p)get_system_function_handle("GOMP_single_start",(void*)GOMP_single_start);
-    }
+    static void * GOMP_single_start_slot = NULL;
+    GOMP_single_start_p GOMP_single_start_h = (GOMP_single_start_p)tau_gomp_resolve_slot(&GOMP_single_start_slot, "GOMP_single_start", (void*)GOMP_single_start);
     bool retval = tau_GOMP_single_start(GOMP_single_start_h);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -1018,10 +941,8 @@ bool  GOMP_single_start()  {
 
 void *  GOMP_single_copy_start()  {
     Tau_global_incr_insideTAU();
-    static GOMP_single_copy_start_p GOMP_single_copy_start_h = NULL;
-    if (GOMP_single_copy_start_h == NULL) {
-        GOMP_single_copy_start_h = (GOMP_single_copy_start_p)get_system_function_handle("GOMP_single_copy_start",(void*)GOMP_single_copy_start);
-    }
+    static void * GOMP_single_copy_start_slot = NULL;
+    GOMP_single_copy_start_p GOMP_single_copy_start_h = (GOMP_single_copy_start_p)tau_gomp_resolve_slot(&GOMP_single_copy_start_slot, "GOMP_single_copy_start", (void*)GOMP_single_copy_start);
     void * retval = tau_GOMP_single_copy_start(GOMP_single_copy_start_h);
     Tau_global_decr_insideTAU();
 	return retval;
@@ -1034,10 +955,8 @@ void *  GOMP_single_copy_start()  {
 
 void  GOMP_single_copy_end(void * a1)  {
     Tau_global_incr_insideTAU();
-    static GOMP_single_copy_end_p GOMP_single_copy_end_h = NULL;
-    if (GOMP_single_copy_end_h == NULL) {
-        GOMP_single_copy_end_h = (GOMP_single_copy_end_p)get_system_function_handle("GOMP_single_copy_end",(void*)GOMP_single_copy_end);
-    }
+    static void * GOMP_single_copy_end_slot = NULL;
+    GOMP_single_copy_end_p GOMP_single_copy_end_h = (GOMP_single_copy_end_p)tau_gomp_resolve_slot(&GOMP_single_copy_end_slot, "GOMP_single_copy_end", (void*)GOMP_single_copy_end);
     tau_GOMP_single_copy_end(GOMP_single_copy_end_h, a1);
     Tau_global_decr_insideTAU();
 }
