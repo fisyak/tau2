@@ -199,9 +199,15 @@ struct Tau_thread_status_flags {
 #if defined(__GNUC__) || defined(__clang__)
 #define TAU_CAPI_LIKELY(x)   __builtin_expect(!!(x), 1)
 #define TAU_CAPI_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define TAU_CAPI_NOINLINE    __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define TAU_CAPI_LIKELY(x)   (x)
+#define TAU_CAPI_UNLIKELY(x) (x)
+#define TAU_CAPI_NOINLINE    __declspec(noinline)
 #else
 #define TAU_CAPI_LIKELY(x)   (x)
 #define TAU_CAPI_UNLIKELY(x) (x)
+#define TAU_CAPI_NOINLINE
 #endif
 
 /* Process-wide shutdown latch indicating TAU is finalizing.
@@ -309,21 +315,17 @@ static inline Tau_thread_status_flags* getTauThreadFlagSignalSafe(int tid) {
     return TheCAPIThreadList()[utid];
 }
 
-static inline Tau_thread_status_flags& getTauThreadFlag(int tid){
+static TAU_CAPI_NOINLINE Tau_thread_status_flags& getTauThreadFlagSlow(int tid) {
     if (tid < 0) {
         TAU_ASSERT(tid >= 0, "Negative thread id passed to getTauThreadFlag");
         tid = 0;
-    }
-
-    if (flag_cache != NULL && tid == flag_cache_tid) {
-        return *flag_cache;
     }
 
     const size_t utid = static_cast<size_t>(tid);
     Tau_thread_status_flags* FlagOut;
     {
         std::lock_guard<std::mutex> guard(CAPIVectorMutex);
-        while(TheCAPIThreadList().size()<=utid){
+        while (TheCAPIThreadList().size() <= utid) {
             TheCAPIThreadList().push_back(new Tau_thread_status_flags());
         }
         FlagOut = TheCAPIThreadList()[utid];
@@ -336,7 +338,14 @@ static inline Tau_thread_status_flags& getTauThreadFlag(int tid){
         flag_cache = FlagOut;
         flag_cache_tid = tid;
     }
-    return *FlagOut;//*TheCAPIThreadList()[tid];
+    return *FlagOut;
+}
+
+static inline Tau_thread_status_flags& getTauThreadFlag(int tid) {
+    if (TAU_CAPI_LIKELY(flag_cache != NULL && tid == flag_cache_tid)) {
+        return *flag_cache;
+    }
+    return getTauThreadFlagSlow(tid);
 }
 //static inline void SetTauThreadFlag
 
@@ -348,6 +357,10 @@ __declspec(thread) int _Tau_global_insideTAU = 0;
 #include "TauPthreadGlobal.h"
 #endif
 static thread_local int tauInTeardownDepth = 0;
+
+static inline bool isLightsOutFast() {
+    return TAU_CAPI_UNLIKELY(lightsOut.load(std::memory_order_relaxed) != 0);
+}
 
 static inline bool isOtherThreadInTeardown() {
     return TAU_CAPI_UNLIKELY(tauTeardownState.load(std::memory_order_relaxed) != 0) &&
@@ -526,11 +539,12 @@ extern "C" Profiler *TauInternal_CurrentProfiler(int tid) {
 }
 
 extern "C" Profiler *TauInternal_ParentProfiler(int tid) {
-  int pos = getTauThreadFlag(tid).Tau_global_stackpos-1;
+  Tau_thread_status_flags& flags = getTauThreadFlag(tid);
+  int pos = flags.Tau_global_stackpos - 1;
   if (pos < 0) {
     return NULL;
   }
-  return &(getTauThreadFlag(tid).Tau_global_stack[pos]);
+  return &(flags.Tau_global_stack[pos]);
 }
 
 extern "C" char *TauInternal_CurrentCallsiteTimerName(int tid) {
@@ -629,7 +643,7 @@ static void Tau_start_timer_impl(void *functionInfo, int phase, int tid, bool re
 
   // Don't start throttled timers
   if (fi && fi->IsThrottled()) return;
-  if (Tau_global_getLightsOut() || isOtherThreadInTeardown()) return;
+  if (isLightsOutFast() || isOtherThreadInTeardown()) return;
 
   // Protect TAU from itself
   TauInternalFunctionGuard protects_this_function;
@@ -774,7 +788,9 @@ static void Tau_start_timer_impl(void *functionInfo, int phase, int tid, bool re
    * Start_impl's own assignment is idempotent — it will overwrite with the same
    * pointer.  The stack is not reallocated between this point and Start_impl's
    * entry, so the pointer is stable. */
-  p->ParentProfiler = TauInternal_ParentProfiler(tid);
+  p->ParentProfiler = (flags.Tau_global_stackpos > 0)
+      ? &(flags.Tau_global_stack[flags.Tau_global_stackpos - 1])
+      : NULL;
 
   /* Memory Profiling — emit context events BEFORE starting the clock so that
    * the mutex acquisition and map lookup inside TriggerEvent are not charged to
@@ -830,7 +846,7 @@ extern "C" void Tau_lite_start_timer(void *functionInfo, int phase)
   FunctionInfo *fi = (FunctionInfo *)functionInfo;
   // Don't start throttled timers
   if (fi->IsThrottled()) return;
-  if (Tau_global_getLightsOut() || isOtherThreadInTeardown()) return;
+  if (isLightsOutFast() || isOtherThreadInTeardown()) return;
 
   if (TauEnv_get_lite_enabled()) {
     // Protect TAU from itself
@@ -844,7 +860,9 @@ extern "C" void Tau_lite_start_timer(void *functionInfo, int phase)
     // move the stack pointer
     //printf("Incrementing stack pointer at 521 for tid:%d\n",tid);
     flags.Tau_global_stackpos++; /* push */
-    Profiler *pp = TauInternal_ParentProfiler(tid);
+    Profiler *pp = (flags.Tau_global_stackpos > 0)
+        ? &(flags.Tau_global_stack[flags.Tau_global_stackpos - 1])
+        : NULL;
     if (fi) {
       fi->IncrNumCalls(tid);    // increment number of calls
     }
@@ -874,7 +892,9 @@ extern "C" void Tau_lite_start_timer(void *functionInfo, int phase)
       flags.Tau_global_stack = newStack;
       flags.Tau_global_stackdepth = newDepth;
       // Re-fetch pp: it pointed into the old (now freed) stack.
-      pp = TauInternal_ParentProfiler(tid);
+      pp = (flags.Tau_global_stackpos > 0)
+          ? &(flags.Tau_global_stack[flags.Tau_global_stackpos - 1])
+          : NULL;
     }
     Profiler *p = &(flags.Tau_global_stack[flags.Tau_global_stackpos]);
     // Record metrics in reverse order so wall clock metrics are recorded after PAPI, etc.
@@ -1124,15 +1144,17 @@ extern "C" void Tau_lite_stop_timer(void *function_info)
   // Don't stop throttled timers
   if (fi->IsThrottled()) {
       //...unless it is already on the stack.
-      Profiler *profiler;
       int tid = RtsLayer::myThread();
-      profiler = (Profiler *)&(getTauThreadFlag(tid).Tau_global_stack[getTauThreadFlag(tid).Tau_global_stackpos]);
+      Tau_thread_status_flags& tflags = getTauThreadFlag(tid);
+      Profiler *profiler = (tflags.Tau_global_stackpos >= 0 && tflags.Tau_global_stack != NULL)
+          ? &(tflags.Tau_global_stack[tflags.Tau_global_stackpos])
+          : NULL;
       // if this timer isn't on the top of the stack, stop it.
       if (profiler && profiler->ThisFunction != fi) {
           return;
       }
   }
-  if (Tau_global_getLightsOut() || isOtherThreadInTeardown()) return;
+  if (isLightsOutFast() || isOtherThreadInTeardown()) return;
 
   if (TauEnv_get_lite_enabled()) {
     // Protect TAU from itself
@@ -1146,8 +1168,7 @@ extern "C" void Tau_lite_stop_timer(void *function_info)
     double delta[TAU_MAX_COUNTERS] = { 0 };
     RtsLayer::getUSecD(tid, timeStamp);
 
-    Profiler *profiler;
-    profiler = (Profiler *)&(getTauThreadFlag(tid).Tau_global_stack[getTauThreadFlag(tid).Tau_global_stackpos]);
+    Profiler *profiler = &(flags.Tau_global_stack[flags.Tau_global_stackpos]);
 
     for (int k = 0; k < Tau_Global_numCounters; k++) {
       delta[k] = timeStamp[k] - profiler->StartTime[k];
@@ -1163,7 +1184,9 @@ extern "C" void Tau_lite_stop_timer(void *function_info)
       //printf("Couldn't add incl time: profiler= %p, profiler->AddInclFlag=%d\n", profiler, profiler->AddInclFlag);
     }
     fi->AddExclTime(delta, tid);
-    Profiler *pp = TauInternal_ParentProfiler(tid);
+    Profiler *pp = (flags.Tau_global_stackpos > 0)
+        ? &(flags.Tau_global_stack[flags.Tau_global_stackpos - 1])
+        : NULL;
 
     if (pp) {
       pp->ThisFunction->ExcludeTime(delta, tid);
@@ -1171,7 +1194,7 @@ extern "C" void Tau_lite_stop_timer(void *function_info)
       //printf("Tau_lite_stop: parent profiler = 0x0: Function name = %s, StoreData?\n", fi->GetName());
       TauProfiler_StoreData(tid);
     }
-    getTauThreadFlag(tid).Tau_global_stackpos--; /* pop */
+    flags.Tau_global_stackpos--; /* pop */
   } else {
     Tau_stop_timer(function_info, Tau_get_thread());
   }
@@ -1179,27 +1202,29 @@ extern "C" void Tau_lite_stop_timer(void *function_info)
 
 extern "C" Profiler * Tau_get_current_profiler(void) {
     int tid = RtsLayer::myThread();
-    return &(getTauThreadFlag(tid).Tau_global_stack[getTauThreadFlag(tid).Tau_global_stackpos]);
+    Tau_thread_status_flags& flags = getTauThreadFlag(tid);
+    return &(flags.Tau_global_stack[flags.Tau_global_stackpos]);
 }
 
 ///////////////////////////////////////////////////////////////////////////
 extern "C" void Tau_stop_current_timer_task(int tid)
 {
-  if (getTauThreadFlag(tid).Tau_global_stackpos >= 0) {
+  Tau_thread_status_flags& flags = getTauThreadFlag(tid);
+  if (flags.Tau_global_stackpos >= 0) {
     // Protect TAU from itself
     TauInternalFunctionGuard protects_this_function;
 
-    Profiler * profiler = &(getTauThreadFlag(tid).Tau_global_stack[getTauThreadFlag(tid).Tau_global_stackpos]);
+    Profiler * profiler = &(flags.Tau_global_stack[flags.Tau_global_stackpos]);
     /* We might have an inconstant stack because of throttling. If one thread
      * throttles a routine while it is on the top of the stack of another thread
      * it will remain there until a stop is called on its parent. Check for this
      * condition before printing a overlap error message. */
     while (!(profiler->ThisFunction->GetProfileGroup() & RtsLayer::TheProfileMask()) &&
-            (getTauThreadFlag(tid).Tau_global_stackpos >= 0))
+            (flags.Tau_global_stackpos >= 0))
     {
       profiler->Stop();
-      getTauThreadFlag(tid).Tau_global_stackpos--; /* pop */
-      profiler = &(getTauThreadFlag(tid).Tau_global_stack[getTauThreadFlag(tid).Tau_global_stackpos]);
+      flags.Tau_global_stackpos--; /* pop */
+      profiler = &(flags.Tau_global_stack[flags.Tau_global_stackpos]);
     }
 
     FunctionInfo * functionInfo = profiler->ThisFunction;
