@@ -354,6 +354,17 @@ static inline bool isOtherThreadInTeardown() {
            tauInTeardownDepth == 0;
 }
 
+/* Short-circuit dynamic TLS (tauInTeardownDepth) on the hot path:
+ * tauInTeardownDepth can only be non-zero while this thread holds a
+ * TAU_TEARDOWN_DESTROYED or TAU_TEARDOWN_FREEZE_STEP count in
+ * tauTeardownState, so tauTeardownState == 0 guarantees tauInTeardownDepth == 0
+ * without invoking __tls_get_addr in shared libraries. */
+static inline bool shouldTrackTimerOp(const Tau_thread_status_flags& flags) {
+    return TAU_CAPI_LIKELY(!flags.Tau_is_thread_fake_for_task_api) &&
+           (TAU_CAPI_LIKELY(tauTeardownState.load(std::memory_order_relaxed) == 0) ||
+            tauInTeardownDepth == 0);
+}
+
 bool Tau_is_destroyed(void) {
     return (tauTeardownState.load(std::memory_order_acquire) & TAU_TEARDOWN_DESTROYED) != 0;
 }
@@ -623,8 +634,7 @@ static void Tau_start_timer_impl(void *functionInfo, int phase, int tid, bool re
   // Protect TAU from itself
   TauInternalFunctionGuard protects_this_function;
   Tau_thread_status_flags& flags = getTauThreadFlag(tid);
-  TauTimerOpGuard timer_op_guard(
-      flags.in_timer_op, tauInTeardownDepth == 0 && !flags.Tau_is_thread_fake_for_task_api);
+  TauTimerOpGuard timer_op_guard(flags.in_timer_op, shouldTrackTimerOp(flags));
   if (isOtherThreadInTeardown()) return;
   // Hoist once: env_ebs_enabled is an init-time constant
   const int ebs_enabled = TauEnv_get_ebs_enabled();
@@ -829,8 +839,7 @@ extern "C" void Tau_lite_start_timer(void *functionInfo, int phase)
     int tid = RtsLayer::myThread();
     // Cache the per-thread flags reference once to avoid repeated TLS resolution.
     Tau_thread_status_flags& flags = getTauThreadFlag(tid);
-    TauTimerOpGuard timer_op_guard(
-        flags.in_timer_op, tauInTeardownDepth == 0 && !flags.Tau_is_thread_fake_for_task_api);
+    TauTimerOpGuard timer_op_guard(flags.in_timer_op, shouldTrackTimerOp(flags));
     if (isOtherThreadInTeardown()) return;
     // move the stack pointer
     //printf("Incrementing stack pointer at 521 for tid:%d\n",tid);
@@ -937,8 +946,7 @@ extern "C" void Tau_stop_timer(void *function_info, int tid ) {
   // Protect TAU from itself
   TauInternalFunctionGuard protects_this_function;
   Tau_thread_status_flags& flags = getTauThreadFlag(tid);
-  TauTimerOpGuard timer_op_guard(
-      flags.in_timer_op, tauInTeardownDepth == 0 && !flags.Tau_is_thread_fake_for_task_api);
+  TauTimerOpGuard timer_op_guard(flags.in_timer_op, shouldTrackTimerOp(flags));
   if (isOtherThreadInTeardown()) return;
   const int ebs_enabled = TauEnv_get_ebs_enabled();
 
@@ -1132,8 +1140,7 @@ extern "C" void Tau_lite_stop_timer(void *function_info)
 
     int tid = RtsLayer::myThread();
     Tau_thread_status_flags& flags = getTauThreadFlag(tid);
-    TauTimerOpGuard timer_op_guard(
-        flags.in_timer_op, tauInTeardownDepth == 0 && !flags.Tau_is_thread_fake_for_task_api);
+    TauTimerOpGuard timer_op_guard(flags.in_timer_op, shouldTrackTimerOp(flags));
     if (isOtherThreadInTeardown()) return;
     double timeStamp[TAU_MAX_COUNTERS] = { 0 };
     double delta[TAU_MAX_COUNTERS] = { 0 };
